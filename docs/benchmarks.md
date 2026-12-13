@@ -10,10 +10,10 @@ Muse's CPUs are shared, so the same command runs at different speeds through the
 
 | Setting | CPU idle | CPU busy |
 |---|---|---|
-| 512×512, 4 steps | 1 min 32 s | about 2 min 25 s (144.6 to 148.2 s) |
+| 512×512, 4 steps | 1 min 32 s | about 2 min 25 s (144.6 to 149.9 s) |
 | 512×768, 8 steps | about 3 min (2 min 42 s with `--cache-mode easycache`) | about 7 min (421 s, with 385 MB free memory) |
 | 512×768, 10 steps | 5 min 7 s | not measured |
-| 512×512, 4 steps, with a LoRA | not measured | 198 s |
+| 512×512, 4 steps, with a LoRA | not measured | 198.1 s |
 
 Breakdown of one busy run at 512×512, 4 steps (148.2 s): sampling 118.8 s, VAE decode 25.7 s, prompt encoding about 2 s.
 
@@ -60,7 +60,7 @@ With little free memory, the decoder's buffer (1728 MB at 512×512, 2592 MB at 5
 ## LoRAs
 
 - A character LoRA (about 132 MB, rank 16) converted to 1428 tensors (DiT 840 + TE 588), all applied, on WSL2 and on Muse.
-- A LoRA slows sampling down: WSL2 50 s → 57 s, Muse 119 to 129 s → 168 s. For a quantized model sd.cpp adds the LoRA in the forward pass at every step (`LoRA apply mode: forward`); merging it into the weights (`--lora-apply-mode merge`) is only chosen for unquantized or INT8 weights.
+- A LoRA slows sampling down: WSL2 50 s → 57 s; Muse, one run after the other, 122.6 s → 168.0 s (149.9 s → 198.1 s in total). For a quantized model sd.cpp adds the LoRA in the forward pass at every step (`LoRA apply mode: forward`); merging it into the weights (`--lora-apply-mode merge`) is only chosen for unquantized or INT8 weights.
 
 ## WSL2 reference
 

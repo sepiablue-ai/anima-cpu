@@ -21,6 +21,14 @@ GPUなしのCPU環境（Muse VMなど、空きメモリ約1.1GB）で Anima の�
   - 測定値と設定の根拠は [docs/benchmarks.md](docs/benchmarks.md)（英語）
 - sd-scripts形式のキャラLoRAを sd.cpp 形式に変換して適用可能（`tools/convert_lora.py`、手順は SKILL.md）
 
+## 作例（Muse 実測、2026-12-13）
+
+<img src="docs/images/muse_512x512_4step.png" width="384" alt="作例">
+
+- 512×512・4ステップ・`--cfg-scale 1`・euler・`-t 2` で 149.9秒（サンプリング 122.6秒、デコード 24.4秒）。Muse の CPU が混んでいる時間帯の値。
+- 同じ条件でキャラLoRA を使うと 198.1秒（サンプリング 168.0秒、デコード 24.6秒）で、約1.3倍かかった。
+- 画像の画素は sd-cli が出力したまま（リサイズや補正などの加工なし）。PNG に埋め込まれる生成情報（プロンプトなど）だけを削除している。
+
 ## インストール
 
 Linux x86_64 用。`curl` と `sha256sum`、zip 展開用に `unzip` か `python3` が必要。

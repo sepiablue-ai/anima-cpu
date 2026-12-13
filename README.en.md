@@ -21,6 +21,14 @@ An agent-oriented recipe repository for generating Anima illustrations on a CPU-
   - The measurements and the reasons for the settings are in [docs/benchmarks.md](docs/benchmarks.md)
 - Converts character LoRAs in sd-scripts format to the sd.cpp format so they can be applied (`tools/convert_lora.py`; see SKILL.md)
 
+## Examples (measured on Muse, 2026-12-13)
+
+<img src="docs/images/muse_512x512_4step.png" width="384" alt="An example">
+
+- 512×512, 4 steps, `--cfg-scale 1`, euler, `-t 2`: 149.9 s (sampling 122.6 s, decode 24.4 s), while Muse's CPU was busy.
+- With a character LoRA under the same conditions: 198.1 s (sampling 168.0 s, decode 24.6 s), about 1.3 times longer.
+- The pixels are exactly as sd-cli wrote them (no resizing or retouching); only the generation info sd-cli embeds in the PNG (the prompt and so on) was removed.
+
 ## Installation
 
 For Linux x86_64. Requires `curl`, `sha256sum`, and either `unzip` or `python3` to extract the zip.
