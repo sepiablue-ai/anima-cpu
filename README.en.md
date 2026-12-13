@@ -1,4 +1,4 @@
-# anima-cpu (working title)
+# anima-cpu
 
 [日本語](README.md) | English
 
@@ -17,8 +17,8 @@ An agent-oriented recipe repository for generating Anima illustrations on a CPU-
   | 512×768, 8 steps | about 3 min (2 min 42 s with caching) | about 7 min (with 385 MB free memory) |
   | 512×768, 10 steps | 5 min 7 s | not measured |
 
-  - Under the same conditions, an older sd.cpp build (`da52b0f`) and the build install.sh pins (`master-1239-786ac39`) run at the same speed (145.9 s vs 144.6 s)
-  - With little free memory, decoding slows down (25.7 s → 47.2 s at 512×512)
+  - A character LoRA makes it about 1.3 times longer, and little free memory slows decoding down
+  - The measurements and the reasons for the settings are in [docs/benchmarks.md](docs/benchmarks.md)
 - Converts character LoRAs in sd-scripts format to the sd.cpp format so they can be applied (`tools/convert_lora.py`; see SKILL.md)
 
 ## Installation
@@ -59,4 +59,4 @@ Anima is under the CircleStone Labs Non-Commercial License. The model and its de
 
 ## Status
 
-Draft. The standard setup is the Anima Turbo Q3_K_M configuration above. (On 2026-12-13, a merged build with the 4-step distillation LoRA sorryhyun/anima-turbo-4step was measured; it was rejected for quality and the merged file was deleted.)
+Installation, generation, and LoRA conversion and use were checked on Muse's VM and on WSL2 (Ubuntu 24.04) on 2026-12-13.

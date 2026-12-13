@@ -3,97 +3,88 @@ name: anima-cpu
 description: Generate Anima illustrations on the CPU alone with stable-diffusion.cpp, on a Linux x86-64 machine without a GPU and with little free memory, such as Muse's VM (about 1.1 GB free). Covers setting it up, generating an image, writing prompts, and converting and applying character LoRAs made with sd-scripts. Use when given this repository, or asked to draw or generate an illustration with Anima, or to draw with a given LoRA (Animaで描いて, イラストを生成して, このLoRAで描いて). Not for working on this repository's own code, or for generating on a GPU.
 ---
 
-# Generating Anima illustrations with anima-cpu
+# Drawing with anima-cpu
 
-How to generate Anima illustrations on a CPU-only, low-memory machine. Measured on: Muse's VM (7.8 GB RAM, about 1.1 GB free, AVX-512, 4 vCPUs that behave like about 1.5 cores).
+anima-cpu turns a prompt into an Anima illustration with stable-diffusion.cpp's sd-cli, on the CPU alone. It needs about
+1.2 to 1.9 GB of memory while it runs; run one sd-cli at a time.
 
-The user says what to draw and, perhaps, which LoRA to use. Everything else is yours: they need not name files, models or options.
-The paths below are relative to `$HOME`. On Muse, only `/home/hatch` survives a replaced VM, so check that `$HOME` is `/home/hatch` before using them.
+The user says what to draw and, perhaps, which LoRA to use. Everything else is yours: they need not name files, models
+or options. The paths below are Muse's, where only `/home/hatch` survives a replaced VM; elsewhere put `$HOME` in place
+of `/home/hatch`.
 
 | What | Where |
 |---|---|
-| this repository (the skill and the conversion script) | `~/anima-cpu/` |
-| sd-cli and the models | `~/anima/bin/`, `~/anima/*.gguf` / `*.safetensors` |
-| the images you make | `~/anima/outputs/`, named after what they show, never overwriting a file |
-| converted LoRAs | `~/anima/loras/` |
+| this skill and its script | `/home/hatch/anima-cpu/` (a clone of the repository) |
+| sd-cli and the models | `/home/hatch/anima/` |
+| the images you make | `/home/hatch/anima/outputs/`, named after what they show, never overwriting a file |
+| converted LoRAs | `/home/hatch/anima/loras/` |
 
 ## 1. Set up, every time
 
-This brings back what a replaced VM lost and picks up changes to the repository. It takes a few seconds when everything is in place.
+A replaced VM loses what was outside `/home/hatch`, and the repository may have changed. Run this first; it takes a few
+seconds when nothing changed:
 
 ```sh
-if [ -d ~/anima-cpu/.git ]; then git -C ~/anima-cpu pull -q --ff-only
-else git clone -q --depth 1 https://github.com/sepiablue-ai/anima-cpu ~/anima-cpu; fi
-bash ~/anima-cpu/install.sh
+if [ -d /home/hatch/anima-cpu/.git ]; then git -C /home/hatch/anima-cpu pull -q --ff-only
+else git clone -q --depth 1 https://github.com/sepiablue-ai/anima-cpu /home/hatch/anima-cpu; fi
+bash /home/hatch/anima-cpu/install.sh
 ```
 
-- The first run downloads about 1.7 GB of sd-cli and models (a few minutes). Tell the user before it starts.
-- install.sh checks the SHA256 of every file. If it is cut off, run it again; it resumes where it stopped.
-- If it stops saying `libgomp.so.1` is missing, ask the user to run `sudo apt install libgomp1`. Do not install it yourself.
-- If it fails for lack of network, go on as long as `~/anima/bin/sd-cli` and the four model files are there.
+If you read this file from anywhere but the clone, read the clone's copy now. The first run downloads about 1.7 GB (a
+few minutes); tell the user before it starts, and that your replies will be slow meanwhile. If it fails for lack of
+network, go on as long as `bin/sd-cli` and the four model files are in `/home/hatch/anima/`.
 
-## 2. Generating
+## 2. Drawing
 
 ```sh
-cd ~/anima
+cd /home/hatch/anima
 bin/sd-cli --diffusion-model anima-q3.gguf --llm qwen3-q4.gguf \
   --vae vae.safetensors --taesd taew.safetensors \
   --lora-model-dir loras --mmap --attn-type flash \
   -p "<prompt>" \
   -W 512 -H 512 --steps 4 --cfg-scale 1 --sampling-method euler -t 2 \
-  -o outputs/<a name that says what it shows>.png
+  -o outputs/<what it shows>.png
 ```
 
-- **Run it in the foreground and wait for it to finish.** On Muse, a process left in the background may stop when you end your turn.
-- **Run one process at a time.** Two at once run out of memory and get killed.
-- `-t 2` is for Muse: its cores are shared, and 4 threads run slower. Elsewhere leave `-t` out, or set it to the number of physical cores.
-- Without `-s`, the seed is always 42, so the same prompt gives the same image. For another image, give `-s 1`, `-s 2`, and so on.
-- If a file of that name is already in `outputs/`, choose another name; never overwrite. When it is done, give the user the image file and its path.
+- **Time.** On Muse an image takes 1.5 to 2.5 minutes at 512×512 with 4 steps, and 3 to 7 minutes at 512×768 with 8
+  steps; a LoRA makes it about 1.3 times longer. It depends on how busy the VM is. Before starting, tell the user the
+  range, and that your replies will be slow until it finishes: you run on the same CPU.
+- **Run it in the foreground and wait.** On Muse a process left in the background may stop when you end your turn.
+- **Size.** 512×512 with 4 steps by default. For better quality, `-W 512 -H 768 --steps 8`. Never go below 512×512.
+- `-t 2` is for Muse, where more threads run slower. Elsewhere leave `-t` out.
+- The seed is 42 unless you give `-s N`: the same prompt gives the same image. For another take, `-s 1`, `-s 2`, ...
+- Give the user the image, attached if the chat allows, and its path.
 
-### Size and steps (measured on Muse)
+## 3. The prompt
 
-Muse's CPUs are shared, so the same command takes about 1.5× longer when the VM is busy. Before starting, tell the user the range, for example "about 1.5 to 2.5 minutes", and that your chat replies will be slow until it finishes: you run on the same VM's CPU and memory. The same goes for install.sh on its first run.
+- Anima reads danbooru-style tags and plain sentences. Start with `masterpiece, best quality, newest, absurdres`;
+  `soft shading, glossy hair` give a modern anime look rather than cel animation.
+- **The negative prompt (`-n`) does nothing** at `--cfg-scale 1`. Write what you want instead: for a modern look, add
+  `newest` or `modern anime style`.
+- Write what you want, never what you do not: "no ..." or "without ..." steers the image toward the word it names.
 
-| Setting | CPU idle | CPU busy |
-|---|---|---|
-| 512×512, 4 steps | 1 min 32 s | about 2 min 25 s |
-| 512×768, 8 steps | about 3 min (2 min 42 s with `--cache-mode easycache`) | about 7 min (with 385 MB free memory) |
-| 512×768, 10 steps | 5 min 7 s | not measured |
+## 4. A character LoRA
 
-- Anima Turbo's official recommendation is 8 to 12 steps. 4 steps is outside it, but the images did not break down in our tests. For better quality, use 512×768 with 8 steps.
-- At 4 steps, `--cache-mode` makes little difference.
-- Do not go below 512×512 (the lower limit for quality).
-- Do not use `--conv-direct` (formerly `--diffusion-conv-direct` / `--vae-conv-direct`): it was slower in our tests (1 min 39 s vs 1 min 32 s).
-- A slow run is usually the VM, not the setup: under the same conditions an older sd.cpp build (`da52b0f`) and the pinned build (`master-1239-786ac39`) took 145.9 s and 144.6 s.
-
-## 3. Prompts
-
-Anima reads both danbooru-style tags and plain sentences.
-
-- The quality tags `masterpiece, best quality, newest, absurdres` and shading tags such as `soft shading, glossy hair` turn a cel-animation look into a modern anime look.
-- **The negative prompt (`-n`) has no effect.** With `--cfg-scale 1` (the value Turbo is made for), classifier-free guidance leaves the negative prompt out of the result. Instead of naming what to avoid, write what you want in the prompt (for example, to avoid an old-fashioned look, add `newest` or `modern anime style`).
-- Do not phrase things as negations such as "no ..." or "without ...": the negated word itself steers the image toward it.
-
-## 4. Character LoRAs (sd-scripts format → sd.cpp format)
-
-ComfyUI reads the sd-scripts format (`lora_unet_*` / `lora_te_*`), but sd.cpp does not. Rewrite only the key names:
+A LoRA made with sd-scripts (keys `lora_unet_*` / `lora_te_*`, as ComfyUI reads them) must be converted once:
 
 ```sh
-python3 ~/anima-cpu/tools/convert_lora.py <original LoRA>.safetensors ~/anima/loras/<name>.safetensors
+python3 /home/hatch/anima-cpu/tools/convert_lora.py <the LoRA>.safetensors /home/hatch/anima/loras/<name>.safetensors
 ```
 
-- Check that it reports `skipped 0`. If not, show the user the key names it lists and decide together; do not guess new entries for the mapping.
-- The mapping: the DiT's `lora_unet_blocks_N_*` → `diffusion_model.blocks.N.*`, and the text encoder's `lora_te_layers_N_*` → `text_encoders.llm.model.layers.N.*`. The alpha tensors are kept. Without the text encoder part, the character turns into someone else.
-- To use it, put `<lora:<name>:0.6>` and the LoRA's trigger word in the prompt. Ask the user for the trigger word, or look it up in the LoRA's training metadata (`ss_tag_frequency`).
-- Measured: a character LoRA (about 132 MB, rank 16) had all 1428 tensors (DiT 840 + TE 588) converted and applied.
+- It must say `skipped 0`. Otherwise show the user the skipped keys; do not add to the script's mapping by guesswork.
+- Then put `<lora:<name>:0.6>` and the LoRA's trigger word in the prompt. Ask the user for the trigger word, or find it
+  in the file's `ss_tag_frequency` metadata.
 
 ## 5. When something is wrong
 
-- It ends with `Killed`, or stops partway: out of memory. Check that no other sd-cli is running, and go back to 512×512. Do not use the Q4 model (about 1.2 GB): it ran out of memory at 832×1216 and took over 12 minutes even at 512×768.
-- Little free memory (`free -m` shows `available` well under 2 GB), or a run killed while decoding: add `--vae-tiling`. It decodes in 256×256 tiles and lowers peak memory by about 680 MB (1831 MB → 1152 MB at 512×512), with no visible seams in our tests. Decoding gets slower (25.7 s → 41.0 s at 512×512), so leave it out when memory is enough.
-- `SHA256 mismatch`: run install.sh once more (the damaged download was removed). If it happens again, the file at the source may have changed. Do not edit the hashes yourself; report it to the user.
-- Soft lines: this comes from Q3 quantization and the tiny VAE (TAEHV), and the Turbo base model's style also differs. Tell the user this is expected.
+- `Killed`, or it stops partway: memory ran out. Check that no other sd-cli is running and go back to 512×512. If
+  `free -m` shows well under 2 GB `available`, add `--vae-tiling`: it uses about 700 MB less but decodes slower, so
+  leave it out otherwise.
+- Slower than the times above: the VM is busy. Changing the settings will not help.
+- `libgomp.so.1` is missing: ask the user to run `sudo apt install libgomp1`; do not install it yourself.
+- `SHA256 mismatch`: run install.sh again. If it happens again, report it to the user; never edit the hashes.
+- Soft lines are expected from the Q3 model and the tiny VAE; say so.
 
-## License
-
-Anima is under the CircleStone Labs Non-Commercial License. The model and its derivatives (including LoRAs) are for non-commercial use only; the generated images are stated to be usable commercially. See the official model card for details.
+Anima is under the CircleStone Labs Non-Commercial License: the model and its derivatives, LoRAs included, are for
+non-commercial use; the images may be used commercially. The measurements behind these settings are in
+`docs/benchmarks.md`.

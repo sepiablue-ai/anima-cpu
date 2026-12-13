@@ -1,4 +1,4 @@
-# anima-cpu（仮）
+# anima-cpu
 
 日本語 | [English](README.en.md)
 
@@ -17,8 +17,8 @@ GPUなしのCPU環境（Muse VMなど、空きメモリ約1.1GB）で Anima の�
   | 512×768・8ステップ | 約3分（キャッシュ有効時2分42秒） | 約7分（空きメモリ385MB時） |
   | 512×768・10ステップ | 5分7秒 | 未計測 |
 
-  - 同じ条件で比べると、旧版の sd.cpp（`da52b0f`）と install.sh で固定した版（`master-1239-786ac39`）は同じ速さ（145.9秒 vs 144.6秒）
-  - 空きメモリが少ないとデコードが遅くなる（512×512 で 25.7秒 → 47.2秒）
+  - キャラLoRAを使うと約1.3倍かかる。空きメモリが少ないとデコードが遅くなる
+  - 測定値と設定の根拠は [docs/benchmarks.md](docs/benchmarks.md)（英語）
 - sd-scripts形式のキャラLoRAを sd.cpp 形式に変換して適用可能（`tools/convert_lora.py`、手順は SKILL.md）
 
 ## インストール
@@ -59,4 +59,4 @@ Animaは CircleStone Labs Non-Commercial License。モデルと派生物（LoRA�
 
 ## 状態
 
-下書き。標準構成は上記のAnima Turbo Q3_K_M構成で確定（2026-12-13に4step蒸留LoRA sorryhyun/anima-turbo-4step のマージ版を実測したが品質NGで不採用・マージ品は削除済み）。
+Muse の VM と WSL2（Ubuntu 24.04）で、インストール・生成・LoRA の変換と適用を確認済み（2026-12-13）。
