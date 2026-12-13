@@ -1,0 +1,5 @@
+*.gguf
+*.safetensors
+*.part
+*.png
+__pycache__/
