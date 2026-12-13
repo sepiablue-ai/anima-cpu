@@ -4,6 +4,8 @@
 
 GPUなしのCPU環境（Muse VMなど、空きメモリ約1.1GB）で Anima のイラストを生成するための、エージェント向け手順リポジトリ。
 
+非公式のプロジェクトで、Anima の開発元（CircleStone Labs）や stable-diffusion.cpp とは関係ありません。
+
 > エージェントへ：このリポジトリを渡されて画像生成を頼まれたら、`skills/anima-cpu/SKILL.md` を読んで手順に従ってください。
 
 ## 何ができるか

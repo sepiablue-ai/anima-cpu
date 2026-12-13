@@ -4,6 +4,8 @@
 
 An agent-oriented recipe repository for generating Anima illustrations on a CPU-only machine without a GPU (such as a Muse VM with about 1.1 GB of free memory).
 
+This is an unofficial project, not affiliated with Anima's developer (CircleStone Labs) or with stable-diffusion.cpp.
+
 > To agents: if you are given this repository and asked to generate an image, read `skills/anima-cpu/SKILL.md` and follow its steps.
 
 ## What it does
