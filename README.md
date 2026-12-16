@@ -2,11 +2,9 @@
 
 日本語 | [English](README.en.md)
 
-GPUなしのCPU環境（Muse VMなど、空きメモリ約1.1GB）で Anima のイラストを生成するための、エージェント向け手順リポジトリ。
+GPUなしのCPU環境（Muse VMなど、空きメモリ約1.1GB）で Anima のイラストを生成するための手順とスクリプトです。
 
 非公式のプロジェクトで、Anima の開発元（CircleStone Labs）や stable-diffusion.cpp とは関係ありません。
-
-> エージェントへ：このリポジトリを渡されて画像生成を頼まれたら、`skills/anima-cpu/SKILL.md` を読んで手順に従ってください。
 
 ## 何ができるか
 
@@ -43,6 +41,19 @@ bash ~/anima-cpu/install.sh
 - `~/anima/` に sd-cli（`bin/`）とモデルを置く（保存先は環境変数 `ANIMA_HOME` で変更可）。合計約1.7GB。
 - 全ファイルの SHA256 を照合する。何度実行してもよく、揃っているものは取り直さず、途中で切れたダウンロードは続きから取る。
 - sd-cli は `libgomp.so.1` を使う。無い環境では install.sh が止まるので、`sudo apt install libgomp1` などで入れる。
+
+### install.sh がすること
+
+実行する前に中身を確認できるよう、動作をまとめておきます。
+
+- **ダウンロード先（5か所）:** GitHub の stable-diffusion.cpp リリース（sd-cli の zip）、Hugging Face の3リポジトリ（モデル3つ）、GitHub の madebyollin/taehv（軽量VAE）。詳細は下の「構成」の表。
+- **確認:** どのファイルも、置く前に install.sh に書かれた SHA256 と照合し、一致しなければ置かない。
+- **書き込み先:** `~/anima/`（`ANIMA_HOME` で変更可）だけ。sudo は使わない。
+- **実行するもの:** 展開した sd-cli を `--version` で1回起動して、動くことを確かめる。
+
+## 生成のしかた
+
+インストール後、手順は [skills/anima-cpu/SKILL.md](skills/anima-cpu/SKILL.md) にまとめてある（コマンド例、プロンプトの書き方、LoRA の変換）。Claude などのエージェントのスキルとしても使える形式。
 
 ## Muse で使うときの注意
 

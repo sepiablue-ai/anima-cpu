@@ -2,11 +2,9 @@
 
 [日本語](README.md) | English
 
-An agent-oriented recipe repository for generating Anima illustrations on a CPU-only machine without a GPU (such as a Muse VM with about 1.1 GB of free memory).
+Steps and scripts for generating Anima illustrations on a CPU-only machine without a GPU (such as a Muse VM with about 1.1 GB of free memory).
 
 This is an unofficial project, not affiliated with Anima's developer (CircleStone Labs) or with stable-diffusion.cpp.
-
-> To agents: if you are given this repository and asked to generate an image, read `skills/anima-cpu/SKILL.md` and follow its steps.
 
 ## What it does
 
@@ -43,6 +41,19 @@ bash ~/anima-cpu/install.sh
 - Puts sd-cli (in `bin/`) and the models in `~/anima/` (change with the `ANIMA_HOME` environment variable). About 1.7 GB in total.
 - Checks the SHA256 of every file. Safe to run any number of times: files already in place are not downloaded again, and an interrupted download resumes where it stopped.
 - sd-cli needs `libgomp.so.1`. Where it is missing, install.sh stops; install it with `sudo apt install libgomp1` or similar.
+
+### What install.sh does
+
+So that you can check it before running it:
+
+- **Downloads from five places:** the stable-diffusion.cpp release on GitHub (the sd-cli zip), three Hugging Face repositories (three models), and madebyollin/taehv on GitHub (the tiny VAE). See the Contents table below.
+- **Checks:** every file is compared with the SHA256 written in install.sh before it is put in place, and is not put in place if it does not match.
+- **Writes to:** `~/anima/` only (change it with `ANIMA_HOME`). It does not use sudo.
+- **Runs:** the extracted sd-cli once with `--version`, to check that it starts.
+
+## Generating
+
+After installing, the steps are in [skills/anima-cpu/SKILL.md](skills/anima-cpu/SKILL.md): command examples, how to write prompts, and converting LoRAs. It is also in the format of a skill for agents such as Claude.
 
 ## Notes for Muse
 
