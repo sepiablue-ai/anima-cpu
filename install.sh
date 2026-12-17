@@ -5,9 +5,28 @@
 # not put in place unless it matches.
 #
 # usage: bash install.sh            (set ANIMA_HOME to install elsewhere; the default is ~/anima)
+#        bash install.sh --snapref  also installs SnapRef (drawing the character of a reference picture without a
+#                                   LoRA): an sd-cli with SnapRef in bin-snapref/ and the SnapRef v3 adapter (764 MB).
+#                                   bin/ stays the upstream sd-cli. Once installed, later runs keep it up to date.
 set -euo pipefail
 
 DEST="${ANIMA_HOME:-$HOME/anima}"
+SNAPREF=0
+for arg in "$@"; do
+  case "$arg" in
+    --snapref) SNAPREF=1 ;;
+    *) printf 'anima-cpu install: unknown option %s (use --snapref or nothing)\n' "$arg" >&2; exit 1 ;;
+  esac
+done
+[ -d "$DEST/bin-snapref" ] && SNAPREF=1
+
+# SnapRef: stable-diffusion.cpp master-1239-786ac39 with SnapRef for Anima ported to it, from the release of the fork
+# sepiablue-ai/stable-diffusion.cpp (branch anima-snapref), built by its GitHub Actions with the same CMake options as
+# the upstream Linux release. Only with --snapref; it goes to bin-snapref/, next to the upstream sd-cli in bin/.
+SNAPREF_TAG=anima-snapref-1
+SNAPREF_URL=https://github.com/sepiablue-ai/stable-diffusion.cpp/releases/download/anima-snapref-1/sd-anima-snapref-1-c449be7-bin-Linux-Ubuntu-24.04-x86_64.zip
+SNAPREF_SHA=786609de3d946f819825677ee94caede3a3828711f10d705ce198b31a5583112
+SNAPREF_MODEL='snapref_v3.safetensors|763737160|bb386052eb97e8339c26711c05d297fbd5e7e555dedf29ab2f01542b62bbc655|https://huggingface.co/0ppxnhximxr/snapref-v3/resolve/main/snapref_v3.safetensors'
 
 # Pin stable-diffusion.cpp to the release we measured (master builds come out daily, and options change)
 SD_TAG=master-1239-786ac39
@@ -95,5 +114,28 @@ printf '%s\n' "$MODELS" | while IFS='|' read -r name size sha url; do
   fetch "$url" "$name" "$sha" "$size"
 done
 
+# --- SnapRef (only with --snapref, or when it was installed before) ---
+if [ "$SNAPREF" = 1 ]; then
+  if [ "$(cat bin-snapref/.sd-tag 2>/dev/null || true)" != "$SNAPREF_TAG" ] || [ ! -x bin-snapref/sd-cli ]; then
+    fetch "$SNAPREF_URL" sd-snapref.zip "$SNAPREF_SHA"
+    rm -rf bin-snapref.new
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q -o sd-snapref.zip -d bin-snapref.new
+    else
+      python3 -m zipfile -e sd-snapref.zip bin-snapref.new
+    fi
+    chmod +x bin-snapref.new/sd-cli bin-snapref.new/sd-server bin-snapref.new/*.so* 2>/dev/null || true
+    started=$(bin-snapref.new/sd-cli --version 2>&1) || { rm -rf bin-snapref.new; fail "sd-cli with SnapRef does not start: $started"; }
+    printf '%s\n' "$SNAPREF_TAG" > bin-snapref.new/.sd-tag
+    rm -rf bin-snapref && mv bin-snapref.new bin-snapref && rm -f sd-snapref.zip
+    say "sd-cli with SnapRef: $started"
+  fi
+  printf '%s\n' "$SNAPREF_MODEL" | while IFS='|' read -r name size sha url; do
+    fetch "$url" "$name" "$sha" "$size"
+  done
+fi
+
 say "done: $DEST"
 ls -lh "$DEST"/*.gguf "$DEST"/*.safetensors "$DEST"/bin/sd-cli >&2
+[ "$SNAPREF" = 1 ] && ls -lh "$DEST"/bin-snapref/sd-cli >&2
+exit 0

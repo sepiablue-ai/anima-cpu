@@ -67,3 +67,56 @@ With little free memory, the decoder's buffer (1728 MB at 512×512, 2592 MB at 5
 Intel Core i3-12100F (AVX2 / AVX-VNNI, no AVX-512, sd.cpp's `alderlake` backend), `-t 4`, 512×512, 4 steps: about 50 s (sampling 44 to 49 s, decode 5 s), peak memory 1.92 GB.
 
 A cgroup limit of 1100 MB (`systemd-run --scope -p MemoryMax=1100M`) killed the run as decoding started, with or without `--vae`, though the same setup runs on Muse with about 1.1 GB free: the limit is not a faithful stand-in for Muse.
+
+## SnapRef (2026-12-17, WSL2)
+
+SnapRef v3 (`snapref_v3.safetensors`, the bf16 file) ported to sd-cli (the fork sepiablue-ai/stable-diffusion.cpp, branch `anima-snapref`, on `master-1239-786ac39`). The
+measurements below used a local build of the same code with the same CMake options.
+How it runs: the reference picture is shrunk to 0.25 megapixels (lanczos with antialiasing on the 8-bit picture, as
+ComfyUI's lanczos does), encoded by the VAE (the mean, not a sample), and run once through the DiT at t = 0 with the
+adapter's reference LoRA, its `cs` mode embedding added to the timestep embedding, and the empty caption as text. The
+self-attention K/V of all 28 blocks are kept (F16, 1024 tokens: 224 MB). During sampling every self-attention of the
+target reads [reference K/V; its own K/V] and the target LoRA is on. The negative branch (only with CFG) has the target
+LoRA and no reference, as in the ComfyUI node at fidelity 1. Both LoRAs are held as Q8_0 by default
+(`--snapref-lora-type`): the reference LoRA (164 MB) only for the reference pass, the target LoRA (30 MB) throughout.
+
+### Same results as the ComfyUI node
+
+ComfyUI (RTX 4070, `SnapRef` (Advanced) node: mode cs, ref_megapixels 0.25, strength 0, fidelity 1) against sd-cli on
+the CPU (`--rng cpu`, `--snapref-lora-type f32`), both with anima-base v1.0 bf16, qwen_3_06b_base and qwen_image_vae;
+512×512, 10 steps, euler / simple, CFG 1, seed 42, the same prompt and reference picture:
+
+| Pair | Mean absolute difference | PSNR |
+|---|---|---|
+| ComfyUI vs sd-cli, without SnapRef | 2.59 | 34.6 dB |
+| ComfyUI vs sd-cli, with SnapRef | 2.45 | 35.1 dB |
+| (ComfyUI with vs without SnapRef) | 35.19 | 14.5 dB |
+
+The reference pass alone, from the same latent: the K/V of blocks 0, 13 and 27 agree with the node's to a cosine
+similarity of 0.99997 or more. Two differences found on the way and fixed: sd.cpp's lanczos resize has no antialiasing
+by default (reference latent 12.7 % off ComfyUI's, the image visibly different) and its VAE encode samples the posterior
+by default. With both fixed, the reference latent is 2.6 % off, the size of the GPU bf16 / CPU f32 difference.
+
+With `--taesd` the reference is encoded by TAEHV, as everything else is: its latent is 7.7 % off the full VAE's, and the
+images showed the same character (512×512, 4 steps). The full VAE would raise peak memory by about 640 MB, so TAEHV stays.
+
+### Time and memory
+
+The command in SKILL.md (`anima-q3.gguf`, 512×512, 4 steps, `-t 2`), Intel Core i3-12100F, the release build:
+
+| | Total | Sampling | Of which the reference pass | VAE decode | Peak RSS (anonymous / file) |
+|---|---|---|---|---|---|
+| Without SnapRef | 78.7 s | 74.1 s | | 7.5 s | 1872 MB (1827 / 988) |
+| With SnapRef | 115.6 s | 109.6 s | 23.9 s | 7.8 s | 1869 MB (1821 / 991) |
+
+Each step is about 15 % slower (18.5 s → 21.5 s); the reference pass costs about one step plus loading. The peak comes
+at decoding in both runs, so SnapRef's memory (K/V and target LoRA, about 255 MB during sampling) does not raise it.
+Without `-r` and `--snapref`, the release build writes images identical to the bit to the upstream release.
+
+On Muse's VM (2026-12-17, the release zip above, CPU busy, about 0.85 to 1.05 GB free), the same command with the
+reference picture `docs/images/snapref_reference.png`: 269.9 s in total (reference pass 50.7 s, sampling 212.1 s,
+decode 40.2 s) against 153.2 s without SnapRef (sampling 123.0 s, decode 26.6 s), 1.76 times as long. sd-cli warned
+about host memory before running, but nothing was killed; the picture's character came through.
+
+Other settings checked on WSL2 (`-t 8`): 512×768 with 8 steps, `--snapref-strength 1.5`, and a second character; all
+kept the character of the picture with no breakdown.

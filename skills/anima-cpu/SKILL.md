@@ -1,6 +1,6 @@
 ---
 name: anima-cpu
-description: Generate Anima illustrations on the CPU alone with stable-diffusion.cpp, on a Linux x86-64 machine without a GPU and with little free memory, such as Muse's VM (about 1.1 GB free). Covers setting it up, generating an image, writing prompts, and converting and applying character LoRAs made with sd-scripts. Use when given this repository, or asked to draw or generate an illustration with Anima, or to draw with a given LoRA (Animaで描いて, イラストを生成して, このLoRAで描いて). Not for working on this repository's own code, or for generating on a GPU.
+description: Generate Anima illustrations on the CPU alone with stable-diffusion.cpp, on a Linux x86-64 machine without a GPU and with little free memory, such as Muse's VM (about 1.1 GB free). Covers setting it up, generating an image, writing prompts, converting and applying character LoRAs made with sd-scripts, and drawing the character of a reference picture without a LoRA (SnapRef). Use when given this repository, or asked to draw or generate an illustration with Anima, to draw with a given LoRA, or to draw the character in a given picture (Animaで描いて, イラストを生成して, このLoRAで描いて, この画像の子を描いて). Not for working on this repository's own code, or for generating on a GPU.
 ---
 
 # Drawing with anima-cpu
@@ -8,7 +8,7 @@ description: Generate Anima illustrations on the CPU alone with stable-diffusion
 anima-cpu turns a prompt into an Anima illustration with stable-diffusion.cpp's sd-cli, on the CPU alone. It needs about
 1.2 to 1.9 GB of memory while it runs; run one sd-cli at a time.
 
-The user says what to draw and, perhaps, which LoRA to use. Everything else is yours: they need not name files, models
+The user says what to draw and, perhaps, which LoRA or which picture of a character to use. Everything else is yours: they need not name files, models
 or options. The paths below are Muse's, where only `/home/hatch` survives a replaced VM; elsewhere put `$HOME` in place
 of `/home/hatch`.
 
@@ -18,6 +18,7 @@ of `/home/hatch`.
 | sd-cli and the models | `/home/hatch/anima/` |
 | the images you make | `/home/hatch/anima/outputs/`, named after what they show, never overwriting a file |
 | converted LoRAs | `/home/hatch/anima/loras/` |
+| reference pictures the user gives you | `/home/hatch/anima/refs/`, as they are |
 
 ## 1. Set up, every time
 
@@ -75,7 +76,29 @@ python3 /home/hatch/anima-cpu/tools/convert_lora.py <the LoRA>.safetensors /home
 - Then put `<lora:<name>:0.6>` and the LoRA's trigger word in the prompt. Ask the user for the trigger word, or find it
   in the file's `ss_tag_frequency` metadata.
 
-## 5. When something is wrong
+## 5. A character from a picture, without a LoRA (SnapRef)
+
+When the user gives a picture of a character and asks for that character in a new scene, use SnapRef: the
+character (face, hair, eyes, outfit) and the look of the picture carry over, with no LoRA and no training.
+
+- **Install it once:** `bash /home/hatch/anima-cpu/install.sh --snapref`. It adds an sd-cli with SnapRef in
+  `bin-snapref/` and the SnapRef v3 adapter (about 800 MB, a few minutes); tell the user first. After that, section 1
+  keeps it up to date.
+- **The picture as it is.** Save it to `/home/hatch/anima/refs/` without changing it. sd-cli shrinks it itself to
+  about 512×512 (0.25 megapixels, aspect kept, never enlarged). Do not crop, resize or retouch it; if it shows several
+  people or the character is tiny in it, ask the user for another picture instead.
+- **Run** `bin-snapref/sd-cli` instead of `bin/sd-cli`, with `-r refs/<picture> --snapref snapref_v3.safetensors`
+  added to the command in section 2; keep everything else. Without a picture, keep using `bin/sd-cli`.
+- **The prompt is the scene only:** `masterpiece, best quality, newest, absurdres, 1girl, solo,` then framing, pose,
+  place and light. Leave out hair, eyes and clothes: they come from the picture, and a tag that disagrees with it
+  pulls the other way. Write clothes only when the user asks for other ones.
+- **Time:** 1.5 to 1.8 times as long as without a picture: on Muse, 512×512 with 4 steps took about 4.5 minutes
+  while the VM was busy (2.5 minutes without the picture). Tell the user before starting.
+- `--snapref-strength 1.5` follows the picture more closely, `0.7` the prompt more (default 1, range 0 to 2).
+  `--snapref-mode char` takes only the character and leaves the art style to the model and the prompt.
+- One picture of one character. Do not add a character LoRA on top. Two characters in one picture are not supported.
+
+## 6. When something is wrong
 
 - `Killed`, or it stops partway: memory ran out. Check that no other sd-cli is running and go back to 512×512. If
   `free -m` shows well under 2 GB `available`, add `--vae-tiling`: it uses about 700 MB less but decodes slower, so
@@ -85,6 +108,6 @@ python3 /home/hatch/anima-cpu/tools/convert_lora.py <the LoRA>.safetensors /home
 - `SHA256 mismatch`: run install.sh again. If it happens again, report it to the user; never edit the hashes.
 - Soft lines are expected from the Q3 model and the tiny VAE; say so.
 
-Anima is under the CircleStone Labs Non-Commercial License: the model and its derivatives, LoRAs included, are for
-non-commercial use; the images may be used commercially. The measurements behind these settings are in
-`docs/benchmarks.md`.
+Anima is under the CircleStone Labs Non-Commercial License: the model and its derivatives, LoRAs included, and the
+SnapRef adapter are for non-commercial use; the images may be used commercially. The measurements behind these
+settings are in `docs/benchmarks.md`.
