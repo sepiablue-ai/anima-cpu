@@ -1,0 +1,522 @@
+diff -ruN a/src/api/generation_image.cpp b/src/api/generation_image.cpp
+--- a/src/api/generation_image.cpp	2026-12-23 11:36:20.484626602 +0900
++++ b/src/api/generation_image.cpp	2026-12-23 11:36:29.981354394 +0900
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <filesystem>
+ 
+ #include "core/file_access.h"
+ #include "core/image_geometry.h"
+@@ -16,6 +17,32 @@
+                sd_version_is_z_image(version) || sd_version_is_boogu_image(version);
+     }
+ 
++    // Names what a saved SnapRef reference depends on besides the picture: the model, the adapter and the LoRAs in use.
++    static std::string snapref_cache_id(const GenerationTemplate& request) {
++        const auto& model = request.context.model.config.context;
++        std::string id;
++        auto add_file = [&](const char* path) {
++            if (path == nullptr || *path == 0) return;
++            std::error_code size_error, time_error;
++            const auto file = std::filesystem::u8path(path);
++            const auto size = std::filesystem::file_size(file, size_error);
++            const auto time = std::filesystem::last_write_time(file, time_error);
++            id += std::string(path) + "|" + std::to_string(size_error ? 0 : size) + "|" +
++                  std::to_string(time_error ? 0 : (long long)time.time_since_epoch().count()) + "\n";
++        };
++        add_file(model.model_path);
++        add_file(model.diffusion_model_path);
++        id += std::to_string(int(model.wtype)) + "|" + (model.tensor_type_rules ? model.tensor_type_rules : "") + "\n";
++        add_file(request.image.snapref_path);
++        for (uint32_t i = 0; i < request.image.lora_count; ++i) {
++            add_file(request.image.loras[i].path);
++            id += std::to_string(request.image.loras[i].multiplier) + "\n";
++        }
++        uint64_t h = 1469598103934665603ull;
++        for (char c : id) h = (h ^ uint64_t(uint8_t(c))) * 1099511628211ull;
++        return std::to_string(h);
++    }
++
+     static std::string reference_pixels(GenerationTemplate& request, const sd_tensor_t* tensor, size_t index, bool encode) {
+         const auto version = request.definition.version;
+         const auto name    = "reference_" + std::to_string(index);
+@@ -137,7 +164,8 @@
+             for (size_t i = 0; i < refs.size(); ++i)
+                 strengths += (i ? ", " : "") + std::to_string(request.image.snapref_strength);
+             std::string options = ", snapref_path = " + literal(std::string(request.image.snapref_path)) +
+-                                  ", snapref_strengths = [" + strengths + "], snapref_condition = snapref_text";
++                                  ", snapref_strengths = [" + strengths + "], snapref_condition = snapref_text" +
++                                  ", snapref_cache_id = " + literal(snapref_cache_id(request));
+             if (request.image.snapref_mode && *request.image.snapref_mode)
+                 options += ", snapref_mode = " + literal(std::string(request.image.snapref_mode));
+             if (request.image.snapref_lora_type && *request.image.snapref_lora_type)
+diff -ruN a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+--- a/src/core/execution_engine.cpp	2026-12-23 11:36:20.499293270 +0900
++++ b/src/core/execution_engine.cpp	2026-12-23 12:04:54.565053772 +0900
+@@ -1,5 +1,8 @@
+ #include "core/execution_engine.h"
+ 
++#if defined(__linux__)
++#include <malloc.h>
++#endif
+ #include <algorithm>
+ #include <exception>
+ #include <unordered_set>
+@@ -965,6 +968,9 @@
+         for (auto backend : session.extra_backends_) {
+             sd_backend_clear_buffer_cache(backend);
+         }
++#if defined(__GLIBC__)
++        malloc_trim(0);  // freed blocks inside the heap go back to the system before the next model needs the memory
++#endif
+         session.started_ = false;
+     }
+ 
+diff -ruN a/src/dgl/bindings/predictor.cpp b/src/dgl/bindings/predictor.cpp
+--- a/src/dgl/bindings/predictor.cpp	2026-12-23 11:36:20.513959939 +0900
++++ b/src/dgl/bindings/predictor.cpp	2026-12-23 11:36:29.973463255 +0900
+@@ -48,6 +48,7 @@
+         options.snapref.path      = get_string(args, "snapref_path");
+         if (!options.snapref.path.empty()) {
+             options.snapref.mode           = get_string(args, "snapref_mode");
++            options.snapref.cache_id       = get_string(args, "snapref_cache_id");
+             options.snapref.read_reference = get_bool(args, "snapref_reference");
+             options.snapref.lora_type      = get_string(args, "snapref_lora_type");
+             options.snapref.ref_lora_type  = get_string(args, "snapref_ref_lora_type");
+diff -ruN a/src/dgl/bindings/registration.cpp b/src/dgl/bindings/registration.cpp
+--- a/src/dgl/bindings/registration.cpp	2026-12-23 11:36:20.513959939 +0900
++++ b/src/dgl/bindings/registration.cpp	2026-12-23 11:36:29.973463255 +0900
+@@ -625,6 +625,7 @@
+              optional_list("snapref_strengths", Kind::Number), optional("snapref_reference", Kind::Boolean, true),
+              choice("snapref_lora_type", {"q8_0", "f16", "bf16", "f32"}, "q8_0"),
+              choice("snapref_ref_lora_type", {"q8_0", "f16", "bf16", "f32"}, "q8_0"),
++             optional("snapref_cache_id", Kind::String, ""),
+              optional("snapref_condition", Kind::Dict),
+              number("guidance", 0, 1000, 3.5), optional_list("skip_layers", Kind::Integer),
+              optional("vace_context", Kind::Tensor), number("vace_strength", 0, 100, 1),
+diff -ruN a/src/dgl/models/diffusion_prediction.h b/src/dgl/models/diffusion_prediction.h
+--- a/src/dgl/models/diffusion_prediction.h	2026-12-23 11:36:20.524959940 +0900
++++ b/src/dgl/models/diffusion_prediction.h	2026-12-23 11:36:29.973463255 +0900
+@@ -43,6 +43,7 @@
+         bool read_reference       = true;
+         std::string lora_type     = "q8_0";
+         std::string ref_lora_type = "q8_0";
++        std::string cache_id;
+         std::shared_ptr<SDCondition> condition;  // empty caption
+     };
+ 
+diff -ruN a/src/dgl/models/dit.cpp b/src/dgl/models/dit.cpp
+--- a/src/dgl/models/dit.cpp	2026-12-23 11:36:20.524959940 +0900
++++ b/src/dgl/models/dit.cpp	2026-12-23 11:36:29.973463255 +0900
+@@ -398,6 +398,7 @@
+                 snapref_params.strengths       = options.snapref.strengths;
+                 snapref_params.read_reference  = options.snapref.read_reference;
+                 snapref_params.lora_type       = options.snapref.lora_type;
++                snapref_params.cache_id        = options.snapref.cache_id;
+                 snapref_params.ref_lora_type   = options.snapref.ref_lora_type;
+                 snapref_params.context         = present(sc.c_crossattn);
+                 snapref_params.t5_ids          = present(sc.c_t5_ids);
+diff -ruN a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+--- a/src/model/diffusion/anima.hpp	2026-12-23 11:36:20.539626608 +0900
++++ b/src/model/diffusion/anima.hpp	2026-12-23 12:04:54.565053772 +0900
+@@ -270,27 +270,34 @@
+                 if (sr && sr->mode == SnapRefAttention::Mode::RECORD) {
+                     // Self-attention K (after norm and RoPE) and V of the reference tokens, kept for sampling.
+                     GGML_ASSERT(N == 1);
+-                    ctx->expand_graph(q_rope);
+                     const std::string base = sr->name + "." + std::to_string(snapref->block);
+                     auto keep              = [&](ggml_tensor* t, const char* part) {
+                         auto flat = ggml_reshape_2d(ctx->ggml_ctx, ggml_cont(ctx->ggml_ctx, t), num_heads * head_dim, L_k);
+                         auto copy = ggml_cast(ctx->ggml_ctx, flat, sr->type);
+                         ctx->persist_cache_tensor(base + "." + part, copy);
+                     };
+-                    keep(k_rope, "k");
++                    keep(k4, "k");  // before RoPE, so that it does not depend on the size of the image
+                     keep(v4, "v");
+                 } else if (sr && sr->mode == SnapRefAttention::Mode::ATTEND) {
+                     GGML_ASSERT(N == 1);
+                     std::vector<ggml_tensor*> ks, vs;
+                     for (size_t r = 0; r < sr->ref_lengths.size(); ++r) {
+                         const std::string base = sr->ref_names[r] + "." + std::to_string(snapref->block);
+-                        auto rk                = ctx->load_cache_tensor(base + ".k");
+-                        auto rv                = ctx->load_cache_tensor(base + ".v");
++                        auto find              = [&](const std::string& n) {
++                            if (sr->files) {
++                                auto it = sr->files->find(n);
++                                if (it != sr->files->end()) return it->second;
++                            }
++                            return ctx->load_cache_tensor(n);
++                        };
++                        auto rk = find(base + ".k");
++                        auto rv = find(base + ".v");
+                         GGML_ASSERT(rk != nullptr && rv != nullptr);
+                         const int64_t len = sr->ref_lengths[r];
+                         if (rk->type != GGML_TYPE_F32) rk = ggml_cast(ctx->ggml_ctx, rk, GGML_TYPE_F32);
+                         if (rv->type != GGML_TYPE_F32) rv = ggml_cast(ctx->ggml_ctx, rv, GGML_TYPE_F32);
+-                        ks.push_back(ggml_reshape_4d(ctx->ggml_ctx, rk, head_dim, len, num_heads, 1));
++                        rk = ggml_reshape_4d(ctx->ggml_ctx, rk, head_dim, num_heads, len, 1);
++                        ks.push_back(Rope::apply_rope(ctx, rk, sr->ref_pe[r], false));
+                         vs.push_back(ggml_reshape_4d(ctx->ggml_ctx, rv, head_dim, num_heads, len, 1));
+                     }
+                     for (size_t r = ks.size(); r-- > 0;) {
+@@ -492,6 +499,9 @@
+ 
+             auto [normed1, gate1] = norm1->forward(ctx, hidden_states, embedded_timestep, temb, mods ? mods[0] : nullptr);
+             auto h                = attn1->forward(ctx, normed1, nullptr, image_pe, image_pe, snapref, false);
++            if (snapref && snapref->last && snapref->attn && snapref->attn->mode == SnapRefAttention::Mode::RECORD) {
++                return hidden_states;  // the K/V of the last block are kept: nothing after them is needed
++            }
+             hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate1));
+ 
+             auto [normed2, gate2] = norm2->forward(ctx, hidden_states, embedded_timestep, temb, mods ? mods[1] : nullptr);
+@@ -673,6 +683,7 @@
+                     snapref_state.lora  = (snapref_lora != nullptr && i < (int)snapref_lora->size()) ? &(*snapref_lora)[i] : nullptr;
+                     snapref_state.attn  = snapref_attn;
+                     snapref_state.block = i;
++                    snapref_state.last  = i + 1 == config.num_layers;
+                     snapref             = &snapref_state;
+                 }
+                 ggml_tensor* mods[3] = {nullptr, nullptr, nullptr};
+@@ -687,6 +698,7 @@
+                 }
+                 sd::ggml_graph_cut::mark_graph_cut(x, "anima.blocks." + std::to_string(i), "x");
+             }
++            if (snapref_attn != nullptr && snapref_attn->mode == SnapRefAttention::Mode::RECORD) return ggml_cont(ctx->ggml_ctx, x);  // the last node is read back
+             x = ggml_ext_slice(ctx, x, 1, 0, img_len);
+ 
+             ggml_tensor* final_mod = nullptr;
+@@ -712,11 +724,14 @@
+             ggml_tensor* mode_embed           = nullptr;
+             const sd::Tensor<float>* image_pe = nullptr;  // RECORD: the reference's own RoPE
+             const sd::Tensor<float>* mask     = nullptr;  // ATTEND: key bias
++            std::vector<const sd::Tensor<float>*> ref_pe;  // ATTEND: RoPE of every reference
+         };
+         LowMemState lowmem_;  // see anima_lowmem.hpp
+         std::unique_ptr<SnapRefAdapter> snapref_adapter_;
+         SnapRefStreamWeights snapref_tgt_;
+         ggml_type snapref_tgt_type_ = GGML_TYPE_COUNT;
++        std::map<std::string, std::unique_ptr<SnapRefFile>> snapref_files_;  // by reference name
++        std::map<std::string, ggml_tensor*> snapref_file_kv_;
+ 
+     public:
+         AnimaConfig config;
+@@ -858,6 +873,7 @@
+                 if (snapref->mask) {
+                     attn.mask = make_input(*snapref->mask);
+                 }
++                for (const auto* pe : snapref->ref_pe) attn.ref_pe.push_back(make_input(*pe));
+                 attn_ptr = &attn;
+             }
+             auto runner_ctx = get_context(gf);
+@@ -948,7 +964,9 @@
+             if (ran) {
+                 std::map<std::string, ggml_tensor*> params;
+                 net.get_param_tensors(params, "");
+-                lowmem_.after_prepare(params, int(config.num_layers));
++                size_t mapped = 0;
++                for (const auto& [n, f] : snapref_files_) mapped += f->bytes();
++                lowmem_.after_prepare(params, int(config.num_layers), mapped);
+             }
+             return true;
+         }
+@@ -961,12 +979,12 @@
+                                   const sd::Tensor<float>& t5_weights               = {},
+                                   const std::vector<sd::Tensor<float>>& ref_latents = {},
+                                   const SnapRefRun* snapref                         = nullptr) {
+-            if (snapref == nullptr && LowMemState::enabled()) {
++            if ((snapref == nullptr || snapref->attn.mode != SnapRefAttention::Mode::RECORD) && LowMemState::enabled()) {
+                 const sd::Tensor<float>* table   = nullptr;
+                 const sd::Tensor<float>* adapted = nullptr;
+                 if (lowmem_prepare(n_threads, timesteps, context, t5_ids, t5_weights, &table, &adapted)) {
+                     auto graph = [&]() -> ggml_cgraph* {
+-                        return build_graph(x, timesteps, *adapted, {}, {}, ref_latents, nullptr, table);
++                        return build_graph(x, timesteps, *adapted, {}, {}, ref_latents, snapref, table);
+                     };
+                     return restore_trailing_singleton_dims(GGMLRunner::compute(graph, n_threads, false), x.dim());
+                 }
+@@ -1042,14 +1060,18 @@
+             }
+             const int64_t W = x.shape()[0], H = x.shape()[1];
+             uint64_t key    = 1469598103934665603ull;
+-            key             = (key ^ uint64_t(W)) * 1099511628211ull;
+-            key             = (key ^ uint64_t(H)) * 1099511628211ull;
++            for (char c : sp.cache_id + "|" + sp.path + "|" + sp.ref_lora_type + "|") key = (key ^ uint64_t(uint8_t(c))) * 1099511628211ull;
+             for (char c : sp.mode) key = (key ^ uint64_t(uint8_t(c))) * 1099511628211ull;
+             if (sp.context) key = snapref_digest(*sp.context, key);
+             const std::string name = "anima.snapref." + std::to_string(key);
+             const ggml_type kv_type = GGML_TYPE_F16;
+ 
++            const char* cache_dir   = getenv("SD_SNAPREF_CACHE");
++            const bool use_files    = cache_dir != nullptr && *cache_dir != 0 && !sp.cache_id.empty();
++            const int64_t kv_dim    = config.hidden_size;
++
+             std::vector<int64_t> lengths;
++            std::vector<sd::Tensor<float>> ref_pes;
+             for (size_t r = 0; r < refs.size(); ++r) {
+                 const auto& ref        = refs[r];
+                 const int64_t rw = ref.shape()[0], rh = ref.shape()[1];
+@@ -1057,16 +1079,6 @@
+                 const int64_t wp = (rw + config.patch_size - 1) / config.patch_size;
+                 lengths.push_back(hp * wp);
+                 const std::string ref_name = name + "." + std::to_string(snapref_digest(ref, 1469598103934665603ull)) + "." + std::to_string(r);
+-                if (snapref_has_cache(ref_name, hp * wp)) {
+-                    continue;
+-                }
+-                const int64_t t0 = ggml_time_ms();
+-                SnapRefStreamWeights ref_lora;
+-                const int row = adapter.mode_row(sp.mode);
+-                if (!ref_lora.load(adapter, "ref", int(config.num_layers), snapref_lora_type(sp.ref_lora_type), row)) {
+-                    return {};
+-                }
+-                LOG_INFO("SnapRef: reference LoRA loaded (%s, %.1f MB)", ggml_type_name(snapref_lora_type(sp.ref_lora_type)), ref_lora.bytes / 1048576.0);
+                 // RoPE of the reference: t = ref_t, centred on the target (SnapRef _encode_reference)
+                 const double h0d = std::nearbyint(double(H / 2) / 2.0 - double(hp) / 2.0);
+                 const double w0d = std::nearbyint(double(W / 2) / 2.0 - double(wp) / 2.0);
+@@ -1082,7 +1094,31 @@
+                 emb.values        = Rope::embed_nd(emb.ids, 1, thetas, config.axes_dim, emb.layout, &emb.frequencies);
+                 auto pe_values    = finish_rope_pe(std::move(emb));
+                 const int64_t len = int64_t(pe_values.size()) / (2 * 2 * (config.head_dim / 2));
+-                sd::Tensor<float> ref_pe({2, 2, config.head_dim / 2, len}, std::move(pe_values));
++                ref_pes.emplace_back(std::vector<int64_t>{2, 2, config.head_dim / 2, len}, std::move(pe_values));
++                if (snapref_files_.count(ref_name) || snapref_has_cache(ref_name, hp * wp)) {
++                    continue;
++                }
++                std::string file;
++                if (use_files) {
++                    char hex[40];
++                    snprintf(hex, sizeof(hex), "%016llx-%zu", (unsigned long long)snapref_digest(ref, key), r);
++                    file        = std::string(cache_dir) + "/" + hex + ".snapref";
++                    auto mapped = std::make_unique<SnapRefFile>();
++                    std::map<std::string, ggml_tensor*> tensors;
++                    if (mapped->open(file, sp.cache_id, ref_name, int(config.num_layers), kv_dim, hp * wp, tensors)) {
++                        snapref_file_kv_.insert(tensors.begin(), tensors.end());
++                        snapref_files_[ref_name] = std::move(mapped);
++                        LOG_INFO("SnapRef: reference %zu loaded from %s", r, file.c_str());
++                        continue;
++                    }
++                }
++                const int64_t t0 = ggml_time_ms();
++                SnapRefStreamWeights ref_lora;
++                const int row = adapter.mode_row(sp.mode);
++                if (!ref_lora.load(adapter, "ref", int(config.num_layers), snapref_lora_type(sp.ref_lora_type), row)) {
++                    return {};
++                }
++                LOG_INFO("SnapRef: reference LoRA loaded (%s, %.1f MB)", ggml_type_name(snapref_lora_type(sp.ref_lora_type)), ref_lora.bytes / 1048576.0);
+                 SnapRefRun run;
+                 run.lora            = &ref_lora.blocks;
+                 run.use_attn        = true;
+@@ -1090,7 +1126,7 @@
+                 run.attn.name       = ref_name;
+                 run.attn.type       = kv_type;
+                 run.mode_embed      = ref_lora.mode_embed;
+-                run.image_pe        = &ref_pe;
++                run.image_pe        = &ref_pes.back();
+                 auto zero_t         = sd::Tensor<float>::from_vector({0.f});
+                 static const std::vector<sd::Tensor<float>> no_refs;
+                 auto rec            = compute(n_threads, ref, zero_t,
+@@ -1126,6 +1162,25 @@
+                 }
+                 LOG_INFO("SnapRef: reference %zu encoded (%lldx%lld latent, %lld tokens) in %.2fs", r,
+                          (long long)rw, (long long)rh, (long long)(hp * wp), (ggml_time_ms() - t0) / 1000.0);
++                if (use_files) {
++                    const bool saved = SnapRefFile::save(file, sp.cache_id, int(config.num_layers), kv_dim, hp * wp, [&](const std::string& part) {
++                        return get_cache_tensor_by_name(ref_name + "." + part);
++                    });
++                    if (saved) {
++                        LOG_INFO("SnapRef: reference %zu saved to %s", r, file.c_str());
++                        auto mapped = std::make_unique<SnapRefFile>();
++                        std::map<std::string, ggml_tensor*> tensors;
++                        if (mapped->open(file, sp.cache_id, ref_name, int(config.num_layers), kv_dim, hp * wp, tensors)) {
++                            snapref_file_kv_.insert(tensors.begin(), tensors.end());
++                            snapref_files_[ref_name] = std::move(mapped);
++                        }
++                    } else {
++                        LOG_WARN("SnapRef: cannot save the reference to %s", file.c_str());
++                    }
++                }
++            }
++            if (use_files && snapref_files_.size() >= refs.size()) {
++                free_cache_ctx_and_buffer();  // every reference is mapped from its file
+             }
+             SnapRefRun run;
+             run.lora = &snapref_tgt_.blocks;
+@@ -1135,6 +1190,8 @@
+                 run.attn.mode        = SnapRefAttention::Mode::ATTEND;
+                 run.attn.ref_lengths = lengths;
+                 run.attn.type        = kv_type;
++                run.attn.files       = &snapref_file_kv_;
++                for (const auto& pe : ref_pes) run.ref_pe.push_back(&pe);
+                 for (size_t r = 0; r < refs.size(); ++r) {
+                     run.attn.ref_names.push_back(name + "." + std::to_string(snapref_digest(refs[r], 1469598103934665603ull)) + "." + std::to_string(r));
+                 }
+diff -ruN a/src/model/diffusion/anima_lowmem.hpp b/src/model/diffusion/anima_lowmem.hpp
+--- a/src/model/diffusion/anima_lowmem.hpp	2026-12-23 11:36:20.543293274 +0900
++++ b/src/model/diffusion/anima_lowmem.hpp	2026-12-23 11:36:29.973463255 +0900
+@@ -109,7 +109,7 @@
+             return mb > reserve ? mb - reserve : 0;
+         }
+ 
+-        void after_prepare(const std::map<std::string, ggml_tensor*>& params, int num_layers) {
++        void after_prepare(const std::map<std::string, ggml_tensor*>& params, int num_layers, size_t reserved_bytes = 0) {
+ #if defined(__linux__)
+             std::vector<ggml_tensor*> once;
+             stream          = LowMemStream();
+@@ -134,7 +134,8 @@
+                 largest = std::max(largest, n);
+             }
+             LowMemStream::advise(once, MADV_PAGEOUT);
+-            const size_t avail = available_mb();
++            size_t avail = available_mb();
++            if (avail < SIZE_MAX / 1048576) avail -= std::min(avail, reserved_bytes / 1048576);  // read in every step as well
+             stream.streamed.assign(num_layers, 0);
+             stream.next.assign(num_layers, -1);
+             int n_stream = 0;
+diff -ruN a/src/model/diffusion/anima_snapref.hpp b/src/model/diffusion/anima_snapref.hpp
+--- a/src/model/diffusion/anima_snapref.hpp	2026-12-23 11:36:20.539626608 +0900
++++ b/src/model/diffusion/anima_snapref.hpp	2026-12-23 11:36:29.981354394 +0900
+@@ -24,6 +24,13 @@
+ #include <string>
+ #include <vector>
+ 
++#if defined(__linux__)
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
+ #include "ggml-backend.h"
+ #include "ggml-cpu.h"
+ #include "ggml.h"
+@@ -53,6 +60,8 @@
+         std::string name;                  // cache prefix; the layer appends ".<block>.k" / ".v"
+         std::vector<int64_t> ref_lengths;     // ATTEND: tokens of every cached reference, in order
+         std::vector<std::string> ref_names;  // ATTEND: cache prefix of every reference, in order
++        std::vector<ggml_tensor*> ref_pe;    // ATTEND: RoPE of every reference (K is kept without it, so that it fits any size)
++        const std::map<std::string, ggml_tensor*>* files = nullptr;  // ATTEND: K/V mapped from files, by cache name
+         ggml_type type     = GGML_TYPE_F16;
+         ggml_tensor* mask  = nullptr;  // ATTEND: additive key bias [n_kv, 1] (log strength on the reference keys), or null
+     };
+@@ -61,6 +70,7 @@
+         const SnapRefBlockLora* lora = nullptr;
+         const SnapRefAttention* attn = nullptr;
+         int block                    = 0;
++        bool last                    = false;
+     };
+ 
+     __STATIC_INLINE__ ggml_tensor* snapref_lora(ggml_context* ctx, const SnapRefLora* lora, ggml_tensor* x, ggml_tensor* out) {
+@@ -75,6 +85,101 @@
+         return ggml_add(ctx, out, h);
+     }
+ 
++    // K/V of one reference in a file (SD_SNAPREF_CACHE), mapped read-only: the reference pass runs once per picture, and
++    // the kernel can drop the pages when memory is short. Layout: a 4096-byte header, then k and v of every block.
++    class SnapRefFile {
++        ggml_context* ctx_            = nullptr;
++        ggml_backend_buffer_t buffer_ = nullptr;
++        void* map_                    = nullptr;
++        size_t size_                  = 0;
++
++    public:
++        static constexpr size_t HEADER = 4096;
++        SnapRefFile() = default;
++        SnapRefFile(const SnapRefFile&) = delete;
++        SnapRefFile& operator=(const SnapRefFile&) = delete;
++        ~SnapRefFile() {
++            if (buffer_) ggml_backend_buffer_free(buffer_);
++            if (ctx_) ggml_free(ctx_);
++#if defined(__linux__)
++            if (map_) munmap(map_, size_);
++#endif
++        }
++        size_t bytes() const { return size_; }
++
++        static std::string header(const std::string& id, int layers, int64_t dim, int64_t len) {
++            std::string h = "anima-snapref-kv/1 f16 " + std::to_string(layers) + " " + std::to_string(dim) + " " + std::to_string(len) + " " + id;
++            h.resize(HEADER, '\0');
++            return h;
++        }
++
++        bool open(const std::string& path, const std::string& id, const std::string& name, int layers, int64_t dim, int64_t len,
++                  std::map<std::string, ggml_tensor*>& out) {
++#if defined(__linux__)
++            const size_t part = size_t(dim * len) * sizeof(ggml_fp16_t);
++            const size_t want = HEADER + part * 2 * size_t(layers);
++            const int fd      = ::open(path.c_str(), O_RDONLY);
++            if (fd < 0) return false;
++            struct stat st;
++            if (fstat(fd, &st) != 0 || size_t(st.st_size) != want) {
++                close(fd);
++                return false;
++            }
++            void* p = mmap(nullptr, want, PROT_READ, MAP_SHARED, fd, 0);
++            close(fd);
++            if (p == MAP_FAILED) return false;
++            map_  = p;
++            size_ = want;
++            if (memcmp(p, header(id, layers, dim, len).data(), HEADER) != 0) return false;
++            madvise(p, want, MADV_WILLNEED);
++            auto* base = static_cast<uint8_t*>(p) + HEADER;
++            ctx_       = ggml_init({ggml_tensor_overhead() * (size_t(layers) * 2 + 8), nullptr, true});
++            buffer_    = ggml_backend_cpu_buffer_from_ptr(base, want - HEADER);
++            if (!ctx_ || !buffer_) return false;
++            size_t pos = 0;
++            for (int b = 0; b < layers; ++b) {
++                for (const char* s : {".k", ".v"}) {
++                    auto* t = ggml_new_tensor_2d(ctx_, GGML_TYPE_F16, dim, len);
++                    if (ggml_backend_tensor_alloc(buffer_, t, base + pos) != GGML_STATUS_SUCCESS) return false;
++                    out[name + "." + std::to_string(b) + s] = t;
++                    pos += part;
++                }
++            }
++            return true;
++#else
++            return false;
++#endif
++        }
++
++        // Written under another name first, so that an interrupted run never leaves a broken file.
++        template <typename Get>
++        static bool save(const std::string& path, const std::string& id, int layers, int64_t dim, int64_t len, Get get) {
++#if defined(__linux__)
++            const std::string tmp = path + ".tmp" + std::to_string(getpid());
++            FILE* f               = fopen(tmp.c_str(), "wb");
++            if (!f) return false;
++            const std::string h = header(id, layers, dim, len);
++            bool ok             = fwrite(h.data(), 1, h.size(), f) == h.size();
++            std::vector<uint8_t> raw(size_t(dim * len) * sizeof(ggml_fp16_t));
++            for (int b = 0; ok && b < layers; ++b) {
++                for (const char* s : {".k", ".v"}) {
++                    ggml_tensor* t = get(std::to_string(b) + s);
++                    ok             = ok && t != nullptr && ggml_nbytes(t) == raw.size();
++                    if (!ok) break;
++                    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
++                    ok = fwrite(raw.data(), 1, raw.size(), f) == raw.size();
++                }
++            }
++            ok = (fclose(f) == 0) && ok;
++            ok = ok && rename(tmp.c_str(), path.c_str()) == 0;
++            if (!ok) remove(tmp.c_str());
++            return ok;
++#else
++            return false;
++#endif
++        }
++    };
++
+     // Reads the matrices one tensor at a time from the safetensors file (never the whole file), so the large
+     // reference LoRA can be loaded for the reference pass and dropped right after it.
+     class SnapRefAdapter {
+diff -ruN a/src/model/diffusion/model.hpp b/src/model/diffusion/model.hpp
+--- a/src/model/diffusion/model.hpp	2026-12-23 11:36:20.543293274 +0900
++++ b/src/model/diffusion/model.hpp	2026-12-23 11:36:29.973463255 +0900
+@@ -60,6 +60,7 @@
+     std::vector<float> strengths;        // per reference picture; 1 = as trained
+     bool read_reference = true;          // false: the negative branch (target LoRA only, no reference)
+     std::string lora_type     = "q8_0";  // target LoRA in memory: q8_0, f16, bf16 or f32
++    std::string cache_id;                // the files behind the K/V (model, adapter, LoRAs): names the file in SD_SNAPREF_CACHE
+     std::string ref_lora_type = "q8_0";  // reference LoRA (loaded only for the reference pass)
+     const sd::Tensor<float>* context     = nullptr;  // condition of an empty caption
+     const sd::Tensor<int32_t>* t5_ids    = nullptr;

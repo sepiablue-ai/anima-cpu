@@ -1,0 +1,598 @@
+diff --git a/src/dgl/ops/sampling.cpp b/src/dgl/ops/sampling.cpp
+index c2d41dd..807ccd0 100644
+--- a/src/dgl/ops/sampling.cpp
++++ b/src/dgl/ops/sampling.cpp
+@@ -8,6 +8,7 @@
+ #include "dgl/ops/predictor.h"
+ #include "dgl/ops/sampling_observer.h"
+ #include "dgl/run_events.h"
++#include "model/diffusion/anima_lowmem.hpp"
+ #include "runtime/denoiser.hpp"
+ 
+ namespace sd::dgl::ops {
+@@ -59,6 +60,10 @@ namespace sd::dgl::ops {
+         LOG_INFO("sampling started: method=%s, steps=%zu", options.method.c_str(), sigmas.size() - 1);
+         auto& model                  = prediction_run.dit();
+         const auto& parameterization = prediction_run.parameterization();
++        Anima::lowmem_schedule().clear();
++        for (size_t i = 0; i + 1 < sigmas.size(); ++i) {
++            Anima::lowmem_schedule().push_back(parameterization.timestep(sigmas[i]));
++        }
+         sd::ParallelScope tensor_scope(model.tensor_executor.get());
+         const Tensor<float> empty;
+         const auto& mask         = options.denoise_mask ? *options.denoise_mask : empty;
+diff --git a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+index cf76310..39180e0 100644
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -8,6 +8,7 @@
+ #include <utility>
+ #include <vector>
+ #include "core/pe_cache.h"
++#include "model/diffusion/anima_lowmem.hpp"
+ 
+ #include "model/common/block.hpp"
+ #include "model/common/rope.hpp"
+@@ -108,11 +109,7 @@ namespace Anima {
+             blocks["2"]    = std::make_shared<Linear>(hidden_features, 3 * in_features, false);
+         }
+ 
+-        std::pair<ggml_tensor*, ggml_tensor*> forward(GGMLRunnerContext* ctx,
+-                                                      ggml_tensor* hidden_states,
+-                                                      ggml_tensor* embedded_timestep,
+-                                                      ggml_tensor* temb = nullptr) {
+-            auto norm     = std::dynamic_pointer_cast<LayerNorm>(blocks["norm"]);
++        ggml_tensor* modulation(GGMLRunnerContext* ctx, ggml_tensor* embedded_timestep, ggml_tensor* temb) {
+             auto linear_1 = std::dynamic_pointer_cast<Linear>(blocks["1"]);
+             auto linear_2 = std::dynamic_pointer_cast<Linear>(blocks["2"]);
+ 
+@@ -123,6 +120,17 @@ namespace Anima {
+             if (temb != nullptr) {
+                 emb = ggml_add(ctx->ggml_ctx, emb, temb);
+             }
++            return emb;
++        }
++
++        // mod: a modulation computed beforehand (see anima_lowmem.hpp); the adaLN weights are then not touched
++        std::pair<ggml_tensor*, ggml_tensor*> forward(GGMLRunnerContext* ctx,
++                                                      ggml_tensor* hidden_states,
++                                                      ggml_tensor* embedded_timestep,
++                                                      ggml_tensor* temb = nullptr,
++                                                      ggml_tensor* mod  = nullptr) {
++            auto norm = std::dynamic_pointer_cast<LayerNorm>(blocks["norm"]);
++            auto emb  = mod != nullptr ? mod : modulation(ctx, embedded_timestep, temb);
+ 
+             auto emb_chunks = ggml_ext_chunk(ctx, emb, 3, 0);
+             auto shift      = emb_chunks[0];
+@@ -148,11 +156,7 @@ namespace Anima {
+             blocks["2"]    = std::make_shared<Linear>(hidden_features, 2 * in_features, false);
+         }
+ 
+-        ggml_tensor* forward(GGMLRunnerContext* ctx,
+-                             ggml_tensor* hidden_states,
+-                             ggml_tensor* embedded_timestep,
+-                             ggml_tensor* temb = nullptr) {
+-            auto norm     = std::dynamic_pointer_cast<LayerNorm>(blocks["norm"]);
++        ggml_tensor* modulation(GGMLRunnerContext* ctx, ggml_tensor* embedded_timestep, ggml_tensor* temb) {
+             auto linear_1 = std::dynamic_pointer_cast<Linear>(blocks["1"]);
+             auto linear_2 = std::dynamic_pointer_cast<Linear>(blocks["2"]);
+ 
+@@ -164,6 +168,16 @@ namespace Anima {
+                 auto temb_2c = ggml_view_2d(ctx->ggml_ctx, temb, 2 * embedding_dim, temb->ne[1], temb->nb[1], 0);
+                 emb          = ggml_add(ctx->ggml_ctx, emb, temb_2c);
+             }
++            return emb;
++        }
++
++        ggml_tensor* forward(GGMLRunnerContext* ctx,
++                             ggml_tensor* hidden_states,
++                             ggml_tensor* embedded_timestep,
++                             ggml_tensor* temb = nullptr,
++                             ggml_tensor* mod  = nullptr) {
++            auto norm = std::dynamic_pointer_cast<LayerNorm>(blocks["norm"]);
++            auto emb  = mod != nullptr ? mod : modulation(ctx, embedded_timestep, temb);
+ 
+             auto emb_chunks = ggml_ext_chunk(ctx, emb, 2, 0);
+             auto shift      = emb_chunks[0];
+@@ -456,13 +470,19 @@ namespace Anima {
+             blocks["mlp"]                         = std::make_shared<AnimaMLP>(hidden_size, hidden_size * mlp_ratio);
+         }
+ 
++        void modulations(GGMLRunnerContext* ctx, ggml_tensor* embedded_timestep, ggml_tensor* temb, std::vector<ggml_tensor*>& out) {
++            for (const char* name : {"adaln_modulation_self_attn", "adaln_modulation_cross_attn", "adaln_modulation_mlp"}) {
++                out.push_back(std::dynamic_pointer_cast<AdaLayerNormZero>(blocks[name])->modulation(ctx, embedded_timestep, temb));
++            }
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* hidden_states,
+                              ggml_tensor* encoder_hidden_states,
+                              ggml_tensor* embedded_timestep,
+                              ggml_tensor* temb,
+                              ggml_tensor* image_pe,
+-                             const SnapRefBlockState* snapref = nullptr) {
++                             const SnapRefBlockState* snapref = nullptr, ggml_tensor** mods = nullptr) {
+             auto norm1 = std::dynamic_pointer_cast<AdaLayerNormZero>(blocks["adaln_modulation_self_attn"]);
+             auto attn1 = std::dynamic_pointer_cast<AnimaAttention>(blocks["self_attn"]);
+             auto norm2 = std::dynamic_pointer_cast<AdaLayerNormZero>(blocks["adaln_modulation_cross_attn"]);
+@@ -470,15 +490,15 @@ namespace Anima {
+             auto norm3 = std::dynamic_pointer_cast<AdaLayerNormZero>(blocks["adaln_modulation_mlp"]);
+             auto mlp   = std::dynamic_pointer_cast<AnimaMLP>(blocks["mlp"]);
+ 
+-            auto [normed1, gate1] = norm1->forward(ctx, hidden_states, embedded_timestep, temb);
++            auto [normed1, gate1] = norm1->forward(ctx, hidden_states, embedded_timestep, temb, mods ? mods[0] : nullptr);
+             auto h                = attn1->forward(ctx, normed1, nullptr, image_pe, image_pe, snapref, false);
+             hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate1));
+ 
+-            auto [normed2, gate2] = norm2->forward(ctx, hidden_states, embedded_timestep, temb);
++            auto [normed2, gate2] = norm2->forward(ctx, hidden_states, embedded_timestep, temb, mods ? mods[1] : nullptr);
+             h                     = attn2->forward(ctx, normed2, encoder_hidden_states, nullptr, nullptr, snapref, true);
+             hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate2));
+ 
+-            auto [normed3, gate3] = norm3->forward(ctx, hidden_states, embedded_timestep, temb);
++            auto [normed3, gate3] = norm3->forward(ctx, hidden_states, embedded_timestep, temb, mods ? mods[2] : nullptr);
+             h                     = mlp->forward(ctx, normed3, snapref ? snapref->lora : nullptr);
+             hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate3));
+ 
+@@ -499,14 +519,19 @@ namespace Anima {
+             blocks["linear"]           = std::make_shared<Linear>(hidden_size, patch_size * patch_size * out_channels, false);
+         }
+ 
++        ggml_tensor* modulation(GGMLRunnerContext* ctx, ggml_tensor* embedded_timestep, ggml_tensor* temb) {
++            return std::dynamic_pointer_cast<AdaLayerNorm>(blocks["adaln_modulation"])->modulation(ctx, embedded_timestep, temb);
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* hidden_states,
+                              ggml_tensor* embedded_timestep,
+-                             ggml_tensor* temb) {
++                             ggml_tensor* temb,
++                             ggml_tensor* mod = nullptr) {
+             auto adaln  = std::dynamic_pointer_cast<AdaLayerNorm>(blocks["adaln_modulation"]);
+             auto linear = std::dynamic_pointer_cast<Linear>(blocks["linear"]);
+ 
+-            hidden_states = adaln->forward(ctx, hidden_states, embedded_timestep, temb);
++            hidden_states = adaln->forward(ctx, hidden_states, embedded_timestep, temb, mod);
+             hidden_states = linear->forward(ctx, hidden_states);
+             return hidden_states;
+         }
+@@ -533,6 +558,56 @@ namespace Anima {
+             blocks["llm_adapter"] = std::make_shared<LLMAdapter>(1024, 1024, 1024, 6, 16);
+         }
+ 
++        ggml_tensor* adapt_context(GGMLRunnerContext* ctx,
++                                   ggml_tensor* encoder_hidden_states,
++                                   ggml_tensor* t5_ids,
++                                   ggml_tensor* t5_weights,
++                                   ggml_tensor* adapter_q_pe,
++                                   ggml_tensor* adapter_k_pe) {
++            auto llm_adapter = std::dynamic_pointer_cast<LLMAdapter>(blocks["llm_adapter"]);
++            auto adapted_context = llm_adapter->forward(ctx, encoder_hidden_states, t5_ids, adapter_q_pe, adapter_k_pe);
++            if (t5_weights != nullptr) {
++                auto w = t5_weights;
++                if (ggml_n_dims(w) == 1) {
++                    w = ggml_reshape_3d(ctx->ggml_ctx, w, 1, w->ne[0], 1);
++                }
++                w               = ggml_repeat_4d(ctx->ggml_ctx, w, adapted_context->ne[0], adapted_context->ne[1], adapted_context->ne[2], 1);
++                adapted_context = ggml_mul(ctx->ggml_ctx, adapted_context, w);
++            }
++            if (adapted_context->ne[1] < 512) {
++                auto pad_ctx    = ggml_ext_zeros(ctx,
++                                                 adapted_context->ne[0],
++                                                 512 - adapted_context->ne[1],
++                                                 adapted_context->ne[2],
++                                                 1);
++                adapted_context = ggml_concat(ctx->ggml_ctx, adapted_context, pad_ctx, 1);
++            } else if (adapted_context->ne[1] > 512) {
++                adapted_context = ggml_ext_slice(ctx, adapted_context, 1, 0, 512);
++            }
++            return adapted_context;
++        }
++
++        // every adaLN modulation of one step: [3*C, num_layers*3 + 1]; the last row is the final layer's (2*C, zero-padded)
++        ggml_tensor* modulation_table(GGMLRunnerContext* ctx, ggml_tensor* timestep) {
++            auto t_embedder        = std::dynamic_pointer_cast<TimestepEmbedder>(blocks["t_embedder"]);
++            auto t_embedding_norm  = std::dynamic_pointer_cast<RMSNorm>(blocks["t_embedding_norm"]);
++            auto final_layer       = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
++            auto timestep_proj     = ggml_ext_timestep_embedding(ctx, timestep, static_cast<int>(config.hidden_size));
++            auto temb              = t_embedder->forward(ctx, timestep_proj);
++            auto embedded_timestep = t_embedding_norm->forward(ctx, timestep_proj);
++            std::vector<ggml_tensor*> rows;
++            for (int i = 0; i < config.num_layers; i++) {
++                std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)])->modulations(ctx, embedded_timestep, temb, rows);
++            }
++            auto last = final_layer->modulation(ctx, embedded_timestep, temb);
++            rows.push_back(ggml_concat(ctx->ggml_ctx, last, ggml_ext_zeros(ctx, config.hidden_size, 1, 1, 1), 0));
++            ggml_tensor* table = rows[0];
++            for (size_t i = 1; i < rows.size(); i++) {
++                table = ggml_concat(ctx->ggml_ctx, table, rows[i], 1);
++            }
++            return table;
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* x,
+                              ggml_tensor* timestep,
+@@ -545,14 +620,15 @@ namespace Anima {
+                              std::vector<ggml_tensor*> ref_latents = {},
+                              const std::vector<SnapRefBlockLora>* snapref_lora = nullptr,
+                              const SnapRefAttention* snapref_attn            = nullptr,
+-                             ggml_tensor* snapref_mode_embed                 = nullptr) {
++                             ggml_tensor* snapref_mode_embed                 = nullptr,
++                             ggml_tensor* mod_table                          = nullptr,
++                             LowMemStream* stream                            = nullptr) {
+             GGML_ASSERT(x->ne[3] == 1);
+ 
+             auto x_embedder       = std::dynamic_pointer_cast<XEmbedder>(blocks["x_embedder"]);
+             auto t_embedder       = std::dynamic_pointer_cast<TimestepEmbedder>(blocks["t_embedder"]);
+             auto t_embedding_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["t_embedding_norm"]);
+             auto final_layer      = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
+-            auto llm_adapter      = std::dynamic_pointer_cast<LLMAdapter>(blocks["llm_adapter"]);
+ 
+             int64_t W = x->ne[0];
+             int64_t H = x->ne[1];
+@@ -573,39 +649,20 @@ namespace Anima {
+             x = x_embedder->forward(ctx, x);
+ 
+             auto timestep_proj     = ggml_ext_timestep_embedding(ctx, timestep, static_cast<int>(config.hidden_size));
+-            auto temb              = t_embedder->forward(ctx, timestep_proj);
+-            auto embedded_timestep = t_embedding_norm->forward(ctx, timestep_proj);
++            auto temb              = mod_table != nullptr ? nullptr : t_embedder->forward(ctx, timestep_proj);
++            auto embedded_timestep = mod_table != nullptr ? nullptr : t_embedding_norm->forward(ctx, timestep_proj);
+             if (snapref_mode_embed != nullptr) {
+                 // SnapRef reference pass: the mode embedding is added to the (normed) timestep embedding only
+                 embedded_timestep = ggml_add(ctx->ggml_ctx, embedded_timestep, snapref_mode_embed);
+             }
+ 
+             if (t5_ids != nullptr) {
+-                auto adapted_context = llm_adapter->forward(ctx, encoder_hidden_states, t5_ids, adapter_q_pe, adapter_k_pe);
+-                if (t5_weights != nullptr) {
+-                    auto w = t5_weights;
+-                    if (ggml_n_dims(w) == 1) {
+-                        w = ggml_reshape_3d(ctx->ggml_ctx, w, 1, w->ne[0], 1);
+-                    }
+-                    w               = ggml_repeat_4d(ctx->ggml_ctx, w, adapted_context->ne[0], adapted_context->ne[1], adapted_context->ne[2], 1);
+-                    adapted_context = ggml_mul(ctx->ggml_ctx, adapted_context, w);
+-                }
+-                if (adapted_context->ne[1] < 512) {
+-                    auto pad_ctx    = ggml_ext_zeros(ctx,
+-                                                     adapted_context->ne[0],
+-                                                     512 - adapted_context->ne[1],
+-                                                     adapted_context->ne[2],
+-                                                     1);
+-                    adapted_context = ggml_concat(ctx->ggml_ctx, adapted_context, pad_ctx, 1);
+-                } else if (adapted_context->ne[1] > 512) {
+-                    adapted_context = ggml_ext_slice(ctx, adapted_context, 1, 0, 512);
+-                }
+-                encoder_hidden_states = adapted_context;
++                encoder_hidden_states = adapt_context(ctx, encoder_hidden_states, t5_ids, t5_weights, adapter_q_pe, adapter_k_pe);
+             }
+ 
+             sd::ggml_graph_cut::mark_graph_cut(x, "anima.prelude", "x");
+-            sd::ggml_graph_cut::mark_graph_cut(embedded_timestep, "anima.prelude", "embedded_timestep");
+-            sd::ggml_graph_cut::mark_graph_cut(temb, "anima.prelude", "temb");
++            if (mod_table == nullptr) sd::ggml_graph_cut::mark_graph_cut(embedded_timestep, "anima.prelude", "embedded_timestep");
++            if (mod_table == nullptr) sd::ggml_graph_cut::mark_graph_cut(temb, "anima.prelude", "temb");
+             sd::ggml_graph_cut::mark_graph_cut(encoder_hidden_states, "anima.prelude", "context");
+ 
+             for (int i = 0; i < config.num_layers; i++) {
+@@ -618,12 +675,25 @@ namespace Anima {
+                     snapref_state.block = i;
+                     snapref             = &snapref_state;
+                 }
+-                x = block->forward(ctx, x, encoder_hidden_states, embedded_timestep, temb, image_pe, snapref);
++                ggml_tensor* mods[3] = {nullptr, nullptr, nullptr};
++                if (mod_table != nullptr) {
++                    for (int m = 0; m < 3; m++) {
++                        mods[m] = ggml_view_2d(ctx->ggml_ctx, mod_table, mod_table->ne[0], 1, mod_table->nb[1], (i * 3 + m) * mod_table->nb[1]);
++                    }
++                }
++                x = block->forward(ctx, x, encoder_hidden_states, embedded_timestep, temb, image_pe, snapref, mod_table != nullptr ? mods : nullptr);
++                if (stream != nullptr && stream->active()) {
++                    x = ggml_map_custom1_inplace(ctx->ggml_ctx, x, LowMemStream::after_block, 1, stream->tag(i));
++                }
+                 sd::ggml_graph_cut::mark_graph_cut(x, "anima.blocks." + std::to_string(i), "x");
+             }
+             x = ggml_ext_slice(ctx, x, 1, 0, img_len);
+ 
+-            x = final_layer->forward(ctx, x, embedded_timestep, temb);  // [N, h*w, ph*pw*C]
++            ggml_tensor* final_mod = nullptr;
++            if (mod_table != nullptr) {
++                final_mod = ggml_view_2d(ctx->ggml_ctx, mod_table, 2 * config.hidden_size, 1, mod_table->nb[1], config.num_layers * 3 * mod_table->nb[1]);
++            }
++            x = final_layer->forward(ctx, x, embedded_timestep, temb, final_mod);  // [N, h*w, ph*pw*C]
+ 
+             x = DiT::unpatchify_and_crop(ctx, x, H, W, config.patch_size, config.patch_size, false);  // [N, C, H, W]
+ 
+@@ -643,6 +713,7 @@ namespace Anima {
+             const sd::Tensor<float>* image_pe = nullptr;  // RECORD: the reference's own RoPE
+             const sd::Tensor<float>* mask     = nullptr;  // ATTEND: key bias
+         };
++        LowMemState lowmem_;  // see anima_lowmem.hpp
+         std::unique_ptr<SnapRefAdapter> snapref_adapter_;
+         SnapRefStreamWeights snapref_tgt_;
+         ggml_type snapref_tgt_type_ = GGML_TYPE_COUNT;
+@@ -724,7 +795,8 @@ namespace Anima {
+                                  const sd::Tensor<int32_t>& t5_ids_tensor                 = {},
+                                  const sd::Tensor<float>& t5_weights_tensor               = {},
+                                  const std::vector<sd::Tensor<float>>& ref_latents_tensor = {},
+-                                 const SnapRefRun* snapref                                = nullptr) {
++                                 const SnapRefRun* snapref                                = nullptr,
++                                 const sd::Tensor<float>* mod_table                       = nullptr) {
+             ggml_tensor* x          = make_input(x_tensor);
+             ggml_tensor* timesteps  = make_input(timesteps_tensor);
+             ggml_tensor* context    = make_optional_input(context_tensor);
+@@ -801,12 +873,86 @@ namespace Anima {
+                                           ref_latents,
+                                           snapref ? snapref->lora : nullptr,
+                                           attn_ptr,
+-                                          snapref ? snapref->mode_embed : nullptr);
++                                          snapref ? snapref->mode_embed : nullptr,
++                                          mod_table ? make_input(*mod_table) : nullptr,
++                                          mod_table ? &lowmem_.stream : nullptr);
+ 
+             ggml_build_forward_expand(gf, out);
+             return gf;
+         }
+ 
++        // Runs once what does not depend on the image (the LLM adapter, the adaLN modulations of every step), then lets
++        // go of those weights, so that sampling keeps only the blocks' own weights in memory. Same operations, same result.
++        bool lowmem_prepare(int n_threads,
++                            const sd::Tensor<float>& timesteps,
++                            const sd::Tensor<float>& context,
++                            const sd::Tensor<int32_t>& t5_ids,
++                            const sd::Tensor<float>& t5_weights,
++                            const sd::Tensor<float>** table,
++                            const sd::Tensor<float>** adapted) {
++            if (timesteps.numel() != 1 || context.empty()) return false;
++            bool ran = false;
++            if (t5_ids.empty()) {
++                *adapted = &context;
++            } else {
++                uint64_t key = LowMemState::digest(context.data(), context.numel() * sizeof(float), 1469598103934665603ull);
++                key          = LowMemState::digest(t5_ids.data(), t5_ids.numel() * sizeof(int32_t), key);
++                if (!t5_weights.empty()) key = LowMemState::digest(t5_weights.data(), t5_weights.numel() * sizeof(float), key);
++                auto it = lowmem_.contexts.find(key);
++                if (it == lowmem_.contexts.end()) {
++                    auto graph = [&]() -> ggml_cgraph* {
++                        ggml_cgraph* gf = new_graph_custom(ANIMA_GRAPH_SIZE);
++                        auto c          = make_input(context);
++                        auto ids        = make_input(t5_ids);
++                        auto w          = make_optional_input(t5_weights);
++                        int64_t tl = ids->ne[0], sl = c->ne[1];
++                        auto q   = make_input(pe_cache_.get_or_create(sd::PECacheKey("anima.adapter_q_pe").add(tl), [&]() {
++                            return sd::Tensor<float>({2, 2, 32, tl}, gen_1d_rope_pe_vec(tl, 64, 10000.f));
++                        }));
++                        auto k   = make_input(pe_cache_.get_or_create(sd::PECacheKey("anima.adapter_k_pe").add(sl), [&]() {
++                            return sd::Tensor<float>({2, 2, 32, sl}, gen_1d_rope_pe_vec(sl, 64, 10000.f));
++                        }));
++                        auto ctx = get_context(gf);
++                        ggml_build_forward_expand(gf, net.adapt_context(&ctx, c, ids, w, q, k));
++                        return gf;
++                    };
++                    auto out = take_or_empty(GGMLRunner::compute(graph, n_threads, false));
++                    if (out.empty()) return false;
++                    if (lowmem_.contexts.size() >= 8) lowmem_.contexts.clear();
++                    it  = lowmem_.contexts.emplace(key, std::move(out)).first;
++                    ran = true;
++                }
++                *adapted = &it->second;
++            }
++            std::vector<float> todo = lowmem_schedule();
++            todo.push_back(timesteps.values()[0]);
++            if (lowmem_.tables.count(todo.back()) == 0) {
++                lowmem_.tables.clear();
++                for (float t : todo) {
++                    if (lowmem_.tables.count(t)) continue;
++                    auto ts    = sd::Tensor<float>::from_vector({t});
++                    auto graph = [&]() -> ggml_cgraph* {
++                        ggml_cgraph* gf = new_graph_custom(ANIMA_GRAPH_SIZE);
++                        auto in         = make_input(ts);
++                        auto ctx        = get_context(gf);
++                        ggml_build_forward_expand(gf, net.modulation_table(&ctx, in));
++                        return gf;
++                    };
++                    auto out = take_or_empty(GGMLRunner::compute(graph, n_threads, false));
++                    if (out.empty()) return false;
++                    lowmem_.tables.emplace(t, std::move(out));
++                    ran = true;
++                }
++            }
++            *table = &lowmem_.tables.at(timesteps.values()[0]);
++            if (ran) {
++                std::map<std::string, ggml_tensor*> params;
++                net.get_param_tensors(params, "");
++                lowmem_.after_prepare(params, int(config.num_layers));
++            }
++            return true;
++        }
++
+         sd::Tensor<float> compute(int n_threads,
+                                   const sd::Tensor<float>& x,
+                                   const sd::Tensor<float>& timesteps,
+@@ -815,6 +961,16 @@ namespace Anima {
+                                   const sd::Tensor<float>& t5_weights               = {},
+                                   const std::vector<sd::Tensor<float>>& ref_latents = {},
+                                   const SnapRefRun* snapref                         = nullptr) {
++            if (snapref == nullptr && LowMemState::enabled()) {
++                const sd::Tensor<float>* table   = nullptr;
++                const sd::Tensor<float>* adapted = nullptr;
++                if (lowmem_prepare(n_threads, timesteps, context, t5_ids, t5_weights, &table, &adapted)) {
++                    auto graph = [&]() -> ggml_cgraph* {
++                        return build_graph(x, timesteps, *adapted, {}, {}, ref_latents, nullptr, table);
++                    };
++                    return restore_trailing_singleton_dims(GGMLRunner::compute(graph, n_threads, false), x.dim());
++                }
++            }
+             auto get_graph = [&]() -> ggml_cgraph* {
+                 return build_graph(x, timesteps, context, t5_ids, t5_weights, ref_latents, snapref);
+             };
+diff --git a/src/model/diffusion/anima_lowmem.hpp b/src/model/diffusion/anima_lowmem.hpp
+new file mode 100644
+index 0000000..97ebb6e
+--- /dev/null
++++ b/src/model/diffusion/anima_lowmem.hpp
+@@ -0,0 +1,163 @@
++#ifndef __SD_MODEL_DIFFUSION_ANIMA_LOWMEM_HPP__
++#define __SD_MODEL_DIFFUSION_ANIMA_LOWMEM_HPP__
++
++// Low-memory sampling for Anima on the CPU with --mmap.
++//  1. The LLM adapter and the adaLN modulations do not depend on the image: they are computed once, before the first
++//     step, and their weights are given back to the system.
++//  2. When the blocks do not fit in the memory that is left, the kernel's LRU would drop every page just before it is
++//     needed again (the blocks are read in a cycle). Instead, a few blocks are streamed (read ahead, dropped after use)
++//     and the others stay in memory, so that a step reads from the disk only what does not fit.
++// SD_ANIMA_LOWMEM=0 turns it off. SD_ANIMA_RAM_MB=N sets the memory for the blocks (default: from MemAvailable).
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#if defined(__linux__)
++#include <sys/mman.h>
++#include <unistd.h>
++#ifndef MADV_PAGEOUT
++#define MADV_PAGEOUT 21
++#endif
++#endif
++
++#include "core/tensor.hpp"
++#include "core/util.h"
++#include "ggml.h"
++
++namespace Anima {
++    // the timesteps of the run about to start, filled in by the sampler
++    inline std::vector<float>& lowmem_schedule() {
++        static std::vector<float> timesteps;
++        return timesteps;
++    }
++
++    struct LowMemStream {
++        struct Tag {
++            LowMemStream* self;
++            int block;
++        };
++        std::vector<std::vector<ggml_tensor*>> weights;  // per block; they are mapped only when the first step starts
++        std::vector<int> next;                                      // per block: the block to read ahead after it, or -1
++        std::vector<char> streamed;
++        std::vector<Tag> tags;
++        bool on = false;
++
++        bool active() const { return on; }
++        void* tag(int block) { return &tags[block]; }
++
++        static void advise(const std::vector<ggml_tensor*>& tensors, int advice) {
++#if defined(__linux__)
++            const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
++            for (const ggml_tensor* t : tensors) {
++                if (t->data == nullptr) continue;
++                uintptr_t a = reinterpret_cast<uintptr_t>(t->data), b = a + ggml_nbytes(t);
++                a = advice == MADV_WILLNEED ? a / page * page : (a + page - 1) / page * page;  // never drop a neighbour's page
++                b = advice == MADV_WILLNEED ? (b + page - 1) / page * page : b / page * page;
++                if (b > a) madvise(reinterpret_cast<void*>(a), b - a, advice);
++            }
++#endif
++        }
++
++        static void after_block(ggml_tensor*, const ggml_tensor*, int ith, int, void* userdata) {
++            if (ith != 0) return;
++#if defined(__linux__)
++            auto* t = static_cast<Tag*>(userdata);
++            auto& s = *t->self;
++            if (s.streamed[t->block]) advise(s.weights[t->block], MADV_PAGEOUT);
++            if (s.next[t->block] >= 0) advise(s.weights[s.next[t->block]], MADV_WILLNEED);
++#endif
++        }
++    };
++
++    struct LowMemState {
++        std::unordered_map<uint64_t, sd::Tensor<float>> contexts;
++        std::map<float, sd::Tensor<float>> tables;
++        LowMemStream stream;
++
++        static bool enabled() {
++            static const bool on = [] {
++                const char* e = std::getenv("SD_ANIMA_LOWMEM");
++                return e == nullptr || std::string(e) != "0";
++            }();
++            return on;
++        }
++
++        static uint64_t digest(const void* data, size_t bytes, uint64_t h) {
++            const auto* p = static_cast<const unsigned char*>(data);
++            for (size_t i = 0; i < bytes; i++) h = (h ^ p[i]) * 1099511628211ull;
++            return h;
++        }
++
++        static size_t available_mb() {
++            if (const char* e = std::getenv("SD_ANIMA_RAM_MB")) return static_cast<size_t>(std::max(0, std::atoi(e)));
++            size_t kb = 0;
++            if (FILE* f = std::fopen("/proc/meminfo", "r")) {
++                char line[128];
++                while (std::fgets(line, sizeof(line), f)) {
++                    if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
++                }
++                std::fclose(f);
++            }
++            if (kb == 0) return SIZE_MAX;
++            const size_t mb = kb / 1024, reserve = 300;  // compute buffers and some room for the rest of the system
++            return mb > reserve ? mb - reserve : 0;
++        }
++
++        void after_prepare(const std::map<std::string, ggml_tensor*>& params, int num_layers) {
++#if defined(__linux__)
++            std::vector<ggml_tensor*> once;
++            stream          = LowMemStream();
++            stream.weights.resize(num_layers);
++            for (const auto& [name, t] : params) {
++                if (t == nullptr) continue;
++                const size_t b = name.find("blocks.");
++                if (name.find("llm_adapter") != std::string::npos || name.find("t_embedder") != std::string::npos ||
++                    name.find("adaln_modulation") != std::string::npos) {
++                    once.push_back(t);
++                } else if (b != std::string::npos) {
++                    const int i = std::atoi(name.c_str() + b + 7);
++                    if (i >= 0 && i < num_layers) stream.weights[i].push_back(t);
++                }
++            }
++            size_t once_bytes = 0, total = 0, largest = 0;
++            for (const auto* t : once) once_bytes += ggml_nbytes(t);
++            for (const auto& b : stream.weights) {
++                size_t n = 0;
++                for (const auto* t : b) n += ggml_nbytes(t);
++                total += n;
++                largest = std::max(largest, n);
++            }
++            LowMemStream::advise(once, MADV_PAGEOUT);
++            const size_t avail = available_mb();
++            stream.streamed.assign(num_layers, 0);
++            stream.next.assign(num_layers, -1);
++            int n_stream = 0;
++            if (largest > 0 && avail < SIZE_MAX / 1048576 && total > avail * 1048576) {
++                // while streaming, two of the streamed blocks are in memory at a time
++                const size_t over = total - avail * 1048576;
++                n_stream          = std::min<int>(num_layers, int((over + largest - 1) / largest) + 2);
++                for (int k = 0; k < n_stream; k++) stream.streamed[size_t(k) * num_layers / n_stream] = 1;
++                // read a streamed block as soon as the one before it was used
++                for (int i = 0; i < num_layers; i++) {
++                    if (!stream.streamed[i]) continue;
++                    int j = (i + 1) % num_layers;
++                    while (!stream.streamed[j]) j = (j + 1) % num_layers;
++                    stream.next[i] = j;
++                }
++                for (int i = 0; i < num_layers; i++) stream.tags.push_back({&stream, i});
++                stream.on = true;
++            }
++            LOG_INFO("Anima low memory: %.0f MB computed once and released, %.0f MB for sampling, %d of %d blocks streamed",
++                     once_bytes / 1048576.0, total / 1048576.0, n_stream, num_layers);
++#endif
++        }
++    };
++}  // namespace Anima
++
++#endif  // __SD_MODEL_DIFFUSION_ANIMA_LOWMEM_HPP__

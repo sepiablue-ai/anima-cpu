@@ -120,3 +120,154 @@ about host memory before running, but nothing was killed; the picture's characte
 
 Other settings checked on WSL2 (`-t 8`): 512×768 with 8 steps, `--snapref-strength 1.5`, and a second character; all
 kept the character of the picture with no breakdown.
+
+## Q4 and the low-memory sd-cli (2026-12-22, WSL2)
+
+Everything above was measured with the Q3 model. Intel Core i3-12100F, `-t 2`, 512×512, 4 steps.
+
+The Q4 measured here is our own build, not the published Q4_K_M (1384 MB) that install.sh fetches, which has not been
+measured. It was made from `anima-turbo-v1.1.safetensors` (circlestone-labs/Anima):
+
+```sh
+sd-cli -M convert --diffusion-model anima-turbo-v1.1.safetensors -o anima-q4-own.gguf --type q4_K \
+  --tensor-type-rules 'llm_adapter\.=q8_0,adaln_modulation=q6_K'
+```
+
+| Model | Size | PSNR against the unquantized model (6 prompts, seed 42 / 1) |
+|---|---|---|
+| Q3_K_M (earlier) | 1022 MB | 12.30 / 12.23 dB |
+| Q4_K, all layers | 1203 MB | 15.30 dB / not listed |
+| Q4_K, LLM adapter Q8_0, adaLN Q6_K (used below) | 1316 MB | 16.65 / 16.07 dB |
+
+What `patches/anima_lowmem.patch` does: the LLM adapter and the adaLN modulations are computed once before the first step
+and their weights (309 MB) released; of the 945 MB of blocks, only those that do not fit in memory are streamed. Images
+were identical, pixel for pixel, with and without it (4 steps, four prompts, one with a LoRA).
+
+| Memory limit (disk 100 MB/s, no swap, one run each, up to decoding) | Q3, upstream sd-cli | Q4, low-memory sd-cli |
+|---|---|---|
+| 1000 MB: sampling / read from disk | 83.7 s / 4343 MB | 86.6 s / 2656 MB |
+| 800 MB: sampling / read from disk | 84.7 s / 4343 MB | 84.4 s / 3293 MB |
+
+| Peak RSS | Up to decoding | Decoding |
+|---|---|---|
+| Q3, upstream sd-cli | 1156 MiB | 1876 MiB |
+| Q4, default | 1140 MiB | 1876 MiB |
+| Q4, `SD_ANIMA_RAM_MB=800`, `--vae-tiling` | 984 MiB | 575 MiB |
+| Q4, `SD_ANIMA_RAM_MB=500`, `--vae-tiling` | 730 MiB | 575 MiB |
+
+Arms and hands: merged arms and a missing hand at seed 42 also came from the unquantized model. `--scheduler beta` alone
+did not fix the merged arms; tags saying where the arms are did, for 8 of 8 seeds. A character LoRA at 0.6 lost its black
+hair in 1 of 3 seeds with Q4 (0 of 3 unquantized), and in none at 1.0.
+
+SnapRef with Q4 (the low-memory change is not active): peak RSS 2083 MiB, against 1869 MiB with Q3; the character of the
+reference picture came through (one picture, one seed).
+
+## Skipping the dropped frames in decoding (2026-12-23, WSL2)
+
+TAEHV is a video decoder: for one image it makes 4 frames and drops the first 3. `patches/tae_skip_frames.patch` works
+out which frames each layer needs for the frame that is kept, and computes only those. The decoding figures in the
+sections above are from before this change.
+
+Intel Core i3-12100F, a Q4 of anima-base v1.0 (not Turbo; decoding does not depend on the model), before → after:
+
+| | VAE decode | Peak RSS while decoding |
+|---|---|---|
+| 512×512, `-t 2`, seed 1 | 7.79 s → 5.59 s | 1871 → 719 MiB |
+| 512×512, `-t 2`, seed 2 | 7.85 s → 5.26 s | 1871 → 720 MiB |
+| 512×512, `-t 4`, seed 42 | 5.34 s → 3.49 s | 1871 → 721 MiB |
+| 512×768, `-t 2` | not timed alone | 2740 → 1012 MiB |
+| 512×512, `-t 2`, `--vae-tiling` | not timed alone | 574 → 289 MiB |
+
+One run each. The images were identical to the bit in all 8 pairs compared: the five above, 416×640, 512×512 with 4
+steps, and 512×512 with a character LoRA. The peak of a whole 512×512 run is now the sampling (about 1140 MiB). Not
+measured: Muse, SnapRef, and the published Q4_K_M.
+
+## GGML_LLAMAFILE=ON (2026-12-23, WSL2)
+
+ggml builds without its llamafile matrix kernels unless asked to, so the small F32 matrices of a LoRA and the decoder's
+convolutions ran on plain dot products. The CPU backends are now built with `GGML_LLAMAFILE=ON`. Intel Core i3-12100F,
+`-t 2`, 512×512, 1 step, a Q4 of anima-base v1.0, one run each, off → on:
+
+| | Sampling | VAE decode |
+|---|---|---|
+| Without a LoRA, seed 11 | 20.74 s → 19.43 s | 5.32 s → 4.33 s |
+| One LoRA, seed 11 | 21.86 s → 19.52 s | 5.31 s → 3.99 s |
+| One LoRA, seed 12 | 22.86 s → 20.89 s | 5.41 s → 4.40 s |
+| Two LoRAs, seed 12 | 26.26 s → 21.90 s | 5.44 s → 4.28 s |
+
+The rounding order changes, so the images are not identical: PSNR 45.8 dB without a LoRA and 38.1 dB with one (4 steps,
+seed 42). The visible difference was an eye outline moved by about a pixel. Not measured: Muse, SnapRef.
+
+## 832×1216 (2026-12-23, WSL2)
+
+Intel Core i3-12100F, `-t 2`, a Q4 of anima-base v1.0, one run each.
+
+Attention grows with the square of the pixel count: about 15% of a step at 512×512 and 38% at 832×1216.
+`patches/ggml_attention.patch` packs each head's K/V once instead of once per 64 query rows, and handles the leftover
+rows and the maximum search with SIMD; `patches/modulate_simd.patch` does the same for the adaLN modulation. The images
+are identical to the bit (512×512, 832×1216, and two stages).
+
+| One step at 832×1216 | Time |
+|---|---|
+| Before | 97.0 s |
+| K/V packed once, leftover rows | 88.7 s |
+| + maximum search | 84.8 s |
+| + modulation (measured as the second stage below) | 83.4 s |
+
+At 512×512 the difference is within the noise (19.4 s before, 18.3 to 20.0 s after). The AVX-512 code, which Muse uses,
+ran there without trouble (see the last section); its gain was not measured.
+
+Two stages (`-W 416 -H 608 --steps 4 --hires --hires-width 832 --hires-height 1216 --hires-sigmas 0.8,0.0`): 171.4 s in
+total (first stage 71.5 s, second 83.4 s, decode 14.8 s). Four full-size steps before these changes come to about 405 s
+(4 × 97.0 + 15.6 s, not run as a whole). Quality was judged by eye on 3 prompts × 2 seeds, on a GPU with anima-base v1.0
+and the Turbo LoRA v0.2: no breakdown of faces, hands or clothes, with slightly stronger lines and contrast than one
+stage. The published Turbo Q4_K_M has not been checked.
+
+Decoding 832×1216 takes 2.4 GB at its peak. `--vae-tiling` cuts the anonymous memory to about 0.65 GB but was 2.7 times
+slower (17.2 s → 45.8 s, two runs at once); the image differs by at most 2 of 255 levels.
+
+On Muse (2026-12-23, the published Q4_K_M, `--vae-tiling` with its default tiles): 205.8 s in total (first stage 72.9 s,
+second 78.0 s, decode 52.1 s). One stage used to take about 7 minutes.
+
+`--vae-tiling` cuts 832×1216 into 54 tiles of 256 px that overlap by half, so about 3.5 times the picture is decoded.
+`--vae-tile-size 448 --vae-tile-overlap 0.15` makes 6 tiles, about 1.2 times. Against the untiled image (3 images, GPU):
+PSNR 57.8 to 59.4 dB, at most 14 of 255 levels (default tiles: 58.3 to 58.9 dB, at most 4). Anonymous memory at decoding:
+642 → 695 MiB. On the CPU the decode took 48.8 s → 18.4 s, but the first ran beside another job and the second mostly
+alone. On Muse: 52.1 s → 24.0 s. At 512×512 the large tiles are the slower choice (WSL2, `-t 2`, two seeds): no tiling
+3.9 / 4.4 s, default tiles 8.3 / 9.1 s, 448 px tiles 12.2 / 12.2 s.
+
+## SnapRef, saved references (2026-12-23, WSL2)
+
+`patches/snapref_cache.patch`: with `SD_SNAPREF_CACHE=<directory>`, the reference K/V are written to a file (235 MB for
+1024 tokens) and mapped the next time. K is kept before RoPE, so that one file serves every image size and both stages.
+The file is named after the picture's latent, the mode and the path, size, time and strength of the model, adapter and
+LoRAs. The low-memory sampling now works with SnapRef too. Intel Core i3-12100F, `-t 2`, a Q4 of anima-base v1.0,
+512×512, 2 steps, one run each:
+
+| | Before | First image | Later images |
+|---|---|---|---|
+| Reading the reference | 25.5 s | 20.2 s | none |
+| One step (the second) | 20.7 s | 19.2 s | 19.4 s |
+| Total | 77.9 s | 68.0 s | 48.3 s |
+| Peak RSS while sampling | 2073 MiB | 2034 MiB | 1389 MiB |
+
+First, later, without a file, and with 16 of 28 blocks streamed: the same image to the bit. Against the version before,
+44.2 dB (what is rounded to F16 changed). Together with two stages: one image checked, no breakdown. For Muse and
+the published Turbo Q4_K_M, see the next section.
+
+## Muse with the published Q4_K_M (2026-12-23)
+
+`-t 2`, 4 steps (two stages: 4 + 1), one run each. "Free" is `available` in `free -m` just before the run.
+
+| | sd-cli | Free | Sampling | Decode | Total |
+|---|---|---|---|---|---|
+| 512×512 | anima-lowmem-4 | 1100 MB | 74.2 s | 6.7 s | 83.7 s |
+| 832×1216, two stages, 448 px tiles | anima-lowmem-4 | 1828 MB | 62.2 + 75.9 s | 24.0 s | 164.7 s |
+| 512×512, SnapRef | anima-lowmem-4 | 1170 MB | 107.2 s (reference 30.6 s) | 6.2 s | 122.9 s |
+| 512×512, SnapRef, another seed | anima-lowmem-4 | 1991 MB | 105.3 s (reference 26.0 s) | 6.3 s | 120.9 s |
+| 512×512, SnapRef, first image | anima-lowmem-5 | 538 MB | 170.6 s (reference 38.7 s) | 10.5 s | 195.5 s |
+| 512×512, SnapRef, next image, another seed | anima-lowmem-5 | not recorded | 133.1 s (reference read from its file) | 10.2 s | 157.6 s |
+
+The VM was busier during the two anima-lowmem-5 runs: decoding, which did not change between the versions, took 1.6 times
+as long. So they show what the saved reference gains (38 s), not how the two versions compare. The user found no
+breakdown or tile seams in the images.

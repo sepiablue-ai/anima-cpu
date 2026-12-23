@@ -9,20 +9,38 @@ This is an unofficial project, not affiliated with Anima's developer (CircleSton
 ## What it does
 
 - Generates Anima illustrations on the CPU alone with stable-diffusion.cpp (sd-cli) and a minimal set of models
-- Measured on a Muse VM (2026-12-13). Muse's CPUs are shared, so times vary by about 1.5× with the load:
+- Measured on a Muse VM (2026-12-23, the current Q4 model, one run each). Muse's CPUs are shared, so times vary by about 1.5× with the load:
 
-  | Setting | CPU idle | CPU busy |
-  |---|---|---|
-  | 512×512, 4 steps | 1 min 32 s | about 2 min 25 s |
-  | 512×768, 8 steps | about 3 min (2 min 42 s with caching) | about 7 min (with 385 MB free memory) |
-  | 512×768, 10 steps | 5 min 7 s | not measured |
+  | Setting | Time |
+  |---|---|
+  | 512×512, 4 steps | 1 min 24 s |
+  | 832×1216, two stages | 2 min 45 s |
+  | 512×512 with a reference picture (SnapRef), first image | 3 min 15 s (CPU busy) |
+  | 512×512 with a reference picture (SnapRef), next image of the same picture | 2 min 38 s (CPU busy) |
 
-  - A character LoRA makes it about 1.3 times longer, and little free memory slows decoding down
+  The first two rows were measured with the previous sd-cli (anima-lowmem-4), the last two with the current one (anima-lowmem-5).
+  - A character LoRA used to make it about 1.3 times longer; with the current sd-cli it adds almost nothing (measured on WSL2, not yet on Muse). Little free memory slows decoding down
+  - Large images such as 832×1216 take about 40% of the time in two stages: drawn at half size, then enlarged and finished (measured on Muse: about 7 min → 2 min 45 s). The composition differs for the same seed
   - The measurements and the reasons for the settings are in [docs/benchmarks.md](docs/benchmarks.md)
 - Converts character LoRAs in sd-scripts format to the sd.cpp format so they can be applied (`tools/convert_lora.py`; see SKILL.md)
-- **Draws the character of one reference picture, without a LoRA** ([SnapRef](https://github.com/ArcAnima/SnapRef) v3, ported to sd.cpp: `-r picture --snapref snapref_v3.safetensors`). At 512×512 with 4 steps it takes about 1.5 to 1.8 times as long (Muse, CPU busy: 2 min 33 s → 4 min 30 s)
+- **Draws the character of one reference picture, without a LoRA** ([SnapRef](https://github.com/ArcAnima/SnapRef) v3, ported to sd.cpp: `-r picture --snapref snapref_v3.safetensors`). From the second image of the same picture on, what was read from it is reused, which takes less time (measured on Muse: 3 min 15 s → 2 min 38 s)
 
-## Examples (measured on Muse, 2026-12-13)
+## From Q3 to Q4 (measured on WSL2, 2026-12-22)
+
+**The Q4 figures in this section are from our own Q4 build (1316 MB).** install.sh fetches the published Q4_K_M (1384 MB), which is quantized differently; the items in this table have not been measured for it (for its time on Muse, see the table above).
+
+| | Before (Q3) | Now (Q4 + low-memory sd-cli) |
+|---|---|---|
+| Closeness to the unquantized model (PSNR, mean of 6 prompts) | 12.3 dB | 16.7 dB |
+| Peak memory | 1876 MiB | about 1140 MiB (while sampling; about 720 MiB while decoding) |
+| Sampling (memory limit 1000 MB / 800 MB) | 83.7 s / 84.7 s | 86.6 s / 84.4 s |
+
+- The model is about 290 MB larger (the published one about 360 MB), but weights needed only once are released first and only what does not fit in free memory is streamed from the disk, so sampling memory and time stay about the same.
+- Decoding skips the frames it would throw away and takes about 30% less time (7.8 s → 5.4 s on WSL2). The images do not change.
+- Arms and hands can still break. The unquantized model does it too.
+- The pixels are exactly as sd-cli wrote them; only the generation info embedded in the PNG was removed.
+
+## Examples (earlier Q3, measured on Muse, 2026-12-13)
 
 <img src="docs/images/muse_512x512_4step.png" width="384" alt="An example">
 
@@ -30,7 +48,7 @@ This is an unofficial project, not affiliated with Anima's developer (CircleSton
 - With a character LoRA under the same conditions: 198.1 s (sampling 168.0 s, decode 24.6 s), about 1.3 times longer.
 - The pixels are exactly as sd-cli wrote them (no resizing or retouching); only the generation info sd-cli embeds in the PNG (the prompt and so on) was removed.
 
-## A character from a reference picture (SnapRef, measured on WSL2, 2026-12-17)
+## A character from a reference picture (SnapRef, earlier Q3, measured on WSL2, 2026-12-17)
 
 <img src="docs/images/snapref_reference.png" width="256" alt="Reference picture"> <img src="docs/images/wsl_snapref_512x512_4step.png" width="256" alt="With SnapRef"> <img src="docs/images/wsl_nosnapref_512x512_4step.png" width="256" alt="Without SnapRef">
 
@@ -50,23 +68,24 @@ git clone --depth 1 https://github.com/sepiablue-ai/anima-cpu ~/anima-cpu
 bash ~/anima-cpu/install.sh
 ```
 
-- Puts sd-cli (in `bin/`) and the models in `~/anima/` (change with the `ANIMA_HOME` environment variable). About 1.7 GB in total.
+- Puts sd-cli (in `bin-lowmem/`) and the models in `~/anima/` (change with the `ANIMA_HOME` environment variable). About 2 GB in total. An earlier `bin/`, `bin-snapref/` and `anima-q3.gguf` are left alone.
+- Files in the repository's `assets/` are used instead of being downloaded (with the same SHA256 check).
 - Checks the SHA256 of every file. Safe to run any number of times: files already in place are not downloaded again, and an interrupted download resumes where it stopped.
 - sd-cli needs `libgomp.so.1`. Where it is missing, install.sh stops; install it with `sudo apt install libgomp1` or similar.
-- To draw a character from a reference picture (SnapRef), run `bash ~/anima-cpu/install.sh --snapref` once: it adds an sd-cli with SnapRef (`bin-snapref/`) and the SnapRef v3 adapter (764 MB). Without `--snapref` nothing is added and everything stays as before.
+- To draw a character from a reference picture (SnapRef), run `bash ~/anima-cpu/install.sh --snapref` once: it adds the SnapRef v3 adapter (764 MB). Without `--snapref` nothing is added and everything stays as before.
 
 ### What install.sh does
 
 So that you can check it before running it:
 
-- **Downloads from five places:** the stable-diffusion.cpp release on GitHub (the sd-cli zip), three Hugging Face repositories (three models), and madebyollin/taehv on GitHub (the tiny VAE). With `--snapref`, also the release of a fork of sd.cpp with SnapRef added, and SnapRef v3 on Hugging Face. See the Contents table below.
+- **Downloads:** the release of the sd.cpp fork (the sd-cli zip), three Hugging Face repositories (Q4 model, text encoder and VAE), and madebyollin/taehv on GitHub (the tiny VAE). With `--snapref`, also SnapRef v3 on Hugging Face. See the Contents table below.
 - **Checks:** every file is compared with the SHA256 written in install.sh before it is put in place, and is not put in place if it does not match.
 - **Writes to:** `~/anima/` only (change it with `ANIMA_HOME`). It does not use sudo.
 - **Runs:** the extracted sd-cli once with `--version`, to check that it starts.
 
 ## Generating
 
-After installing, the steps are in [skills/anima-cpu/SKILL.md](skills/anima-cpu/SKILL.md): command examples, how to write prompts, and converting LoRAs. It is also in the format of a skill for agents such as Claude.
+After installing, the steps are in [skills/anima-cpu/SKILL.md](skills/anima-cpu/SKILL.md): command examples and converting LoRAs. It is also in the format of a skill for agents such as Claude.
 
 ## Notes for Muse
 
@@ -75,30 +94,31 @@ After installing, the steps are in [skills/anima-cpu/SKILL.md](skills/anima-cpu/
 
 ## Contents (models are not bundled)
 
-The model files are not part of this repository. install.sh fetches them from the sources below (Anima Turbo and Qwen3 are GGUF quantizations by third parties).
+The model files are not part of this repository. install.sh fetches them from the sources below (Anima and Qwen3 are GGUF quantizations by third parties).
 
 | Saved as | What | Source |
 |---|---|---|
-| `anima-q3.gguf` | Anima Turbo v1.1 Q3_K_M (about 975 MB) | vanes430/Anima-Turbo-V1.1-GGUF |
+| `anima-q4.gguf` | Anima Turbo v1.1 Q4_K_M (about 1.4 GB) | vanes430/Anima-Turbo-V1.1-GGUF |
 | `qwen3-q4.gguf` | Qwen3-0.6B-Base Q4_K_S (about 366 MB, text encoder) | mradermacher/Qwen3-0.6B-Base-GGUF |
 | `vae.safetensors` | qwen_image_vae (243 MB) | Comfy-Org/Qwen-Image |
 | `taew.safetensors` | TAEHV taew2_1 (22 MB, tiny VAE; VAE decode 179 s → 27 s) | madebyollin/taehv (GitHub) |
 | `snapref_v3.safetensors` | SnapRef v3 adapter (764 MB, only with `--snapref`) | 0ppxnhximxr/snapref-v3 |
-| `bin/` | stable-diffusion.cpp `master-1239-786ac39`, Linux x86_64 CPU build | leejet/stable-diffusion.cpp |
-| `bin-snapref/` | the same version with SnapRef added (only with `--snapref`; below) | sepiablue-ai/stable-diffusion.cpp (fork) |
+| `bin-lowmem/` | stable-diffusion.cpp `master-1239-786ac39` with SnapRef and the low-memory change, Linux x86_64 CPU build (below) | sepiablue-ai/stable-diffusion.cpp (fork) |
 
-### The sd-cli in bin-snapref/
+### The sd-cli in bin-lowmem/
 
-Upstream stable-diffusion.cpp has no SnapRef, so install.sh takes the release of [sepiablue-ai/stable-diffusion.cpp](https://github.com/sepiablue-ai/stable-diffusion.cpp/tree/anima-snapref) (branch `anima-snapref`), a fork of `master-1239-786ac39` with SnapRef ported to it. Its zip is built by the fork's GitHub Actions with the same CMake options as the upstream Linux release. The changes and licenses are in the fork's `ANIMA_SNAPREF.md`. Without `-r` and `--snapref` it writes images identical, pixel for pixel, to upstream, with or without a LoRA.
+[sepiablue-ai/stable-diffusion.cpp](https://github.com/sepiablue-ai/stable-diffusion.cpp/tree/anima-snapref) (branch `anima-snapref`, c449be7), which has SnapRef ported to it, with [patches/anima_lowmem.patch](patches/anima_lowmem.patch) (low memory), [patches/tae_skip_frames.patch](patches/tae_skip_frames.patch) (less work in decoding), [patches/modulate_simd.patch](patches/modulate_simd.patch) and [patches/ggml_attention.patch](patches/ggml_attention.patch) (less work in sampling; apply the latter inside `ggml`), and [patches/snapref_cache.patch](patches/snapref_cache.patch) (saves and reuses what SnapRef reads from the picture; apply it last) applied and built with the CMake options of the upstream Linux release plus `GGML_LLAMAFILE=ON` (faster LoRAs and decoding; the rounding order changes, so images differ very slightly from earlier builds). None of the patches alters the images (with SnapRef, rounding makes a very slight difference). `SD_ANIMA_LOWMEM=0` turns the low-memory change off, and `SD_ANIMA_RAM_MB=N` sets the memory for the weights (default: available memory − 300 MB). With SnapRef the peak memory is 2034 MiB for the first image of a picture and 1389 MiB for later ones (512×512, WSL2).
 
 ## License
 
 The files in this repository (scripts and documentation) are under the [MIT License](LICENSE). It covers only the files in this repository: the models and stable-diffusion.cpp that install.sh downloads are under the licenses of their own sources.
 
-The sd-cli in `bin-snapref/` is a fork of stable-diffusion.cpp (MIT License) that includes code ported from SnapRef (Apache-2.0); the license notices are in the fork and in its zip. The SnapRef v3 adapter is under the same CircleStone Labs Non-Commercial License as Anima.
+The sd-cli in `bin-lowmem/` is a fork of stable-diffusion.cpp (MIT License) that includes code ported from SnapRef (Apache-2.0); the license notices are in the fork and in its zip. The SnapRef v3 adapter is under the same CircleStone Labs Non-Commercial License as Anima.
+
+`anima-q4.gguf` is a version of Anima Turbo v1.1 modified (quantized) by a third party and not an official product.
 
 Anima is under the CircleStone Labs Non-Commercial License. The model and its derivatives (including LoRAs) are for non-commercial use only. A LoRA converted with `tools/convert_lora.py` is a derivative of the original LoRA, so it is also for non-commercial use only. The generated images (Outputs) themselves are stated to be usable commercially. See the official model card and LICENSE for details.
 
 ## Status
 
-Installation, generation, and LoRA conversion and use were checked on Muse's VM and on WSL2 (Ubuntu 24.04) on 2026-12-13. SnapRef was checked on Muse's VM and on WSL2 on 2026-12-17.
+Installation, generation, and LoRA conversion and use were checked on Muse's VM and on WSL2 (Ubuntu 24.04) on 2026-12-13. SnapRef was checked on Muse's VM and on WSL2 on 2026-12-17. The low-memory sd-cli was checked with our own Q4 build, on WSL2 only (2026-12-22). The decoding change was checked with a Q4 of Anima base, on WSL2 only (2026-12-23). Generation with the published Q4_K_M, and anything on Muse, has not been checked yet.

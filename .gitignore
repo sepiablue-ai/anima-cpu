@@ -3,4 +3,5 @@
 *.part
 *.png
 __pycache__/
+/assets/
 !docs/images/*.png

@@ -1,0 +1,173 @@
+diff --git a/src/ggml-cpu/ops.cpp b/src/ggml-cpu/ops.cpp
+index f3056f7..092a19e 100644
+--- a/src/ggml-cpu/ops.cpp
++++ b/src/ggml-cpu/ops.cpp
+@@ -8965,6 +8965,27 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+     }
+ }
+ 
++// n is a multiple of 16
++static inline void ggml_fa_tile_max(int n, float * s, const float * x) {
++#if defined(__AVX512F__)
++    __m512 m = _mm512_loadu_ps(x);
++    for (int i = 16; i < n; i += 16) {
++        m = _mm512_max_ps(m, _mm512_loadu_ps(x + i));
++    }
++    *s = _mm512_reduce_max_ps(m);
++#elif defined(__AVX__)
++    __m256 m = _mm256_loadu_ps(x);
++    for (int i = 8; i < n; i += 8) {
++        m = _mm256_max_ps(m, _mm256_loadu_ps(x + i));
++    }
++    float t[8];
++    _mm256_storeu_ps(t, m);
++    ggml_vec_max_f32(8, s, t);
++#else
++    ggml_vec_max_f32(n, s, x);
++#endif
++}
++
+ static void ggml_compute_forward_flash_attn_ext_tiled(
+         const ggml_compute_params * params,
+         ggml_tensor * dst,
+@@ -9046,6 +9067,13 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+     const ggml_tensor * kv_rows = dst->src[5];
+     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+ 
++    // Without a mask or kv_rows every Q tile of a head reads the same K/V tiles: convert and pack them once per head.
++    const bool pack_once = mask == nullptr && kv_rows == nullptr;
++    static thread_local std::vector<float> kv_pack;
++    int pack_iq2 = -1;
++    int pack_iq3 = -1;
++    const int64_t n_kv_tiles = (n_kv_cols + KV_TILE_SZ - 1) / KV_TILE_SZ;
++
+     int ir = ir0;
+     while (ir < ir1) {
+         // q indices for the start of this tile
+@@ -9116,6 +9144,45 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+         memset(K_f32, 0, DK * KV_TILE_SZ * sizeof(float));
+         memset(V32,   0, KV_TILE_SZ * DV * sizeof(float));
+ 
++        if (pack_once && (iq2 != pack_iq2 || iq3 != pack_iq3)) {
++            pack_iq2 = iq2;
++            pack_iq3 = iq3;
++            const size_t need = n_kv_tiles * KV_TILE_SZ * (DK + DV);
++            if (kv_pack.size() < need) {
++                kv_pack.resize(need);
++            }
++            float * row = VKQ32; // DV floats, cleared again below
++            GGML_ASSERT(DK <= Q_TILE_SZ * DV);
++            for (int64_t it = 0; it < n_kv_tiles; it++) {
++                float * pk = kv_pack.data() + it * KV_TILE_SZ * (DK + DV);
++                float * pv = pk + KV_TILE_SZ * DK;
++                for (int tk = 0; tk < KV_TILE_SZ; tk++) {
++                    const int64_t i = it * KV_TILE_SZ + tk;
++                    if (i >= n_kv_cols) {
++                        for (int64_t dk = 0; dk < DK; dk++) {
++                            pk[dk * KV_TILE_SZ + tk] = 0.0f;
++                        }
++                        memset(pv + tk * DV, 0, DV * sizeof(float));
++                        continue;
++                    }
++                    const char * k_data = (const char *)k->data + i*nbk1 + ik2*nbk2 + ik3*nbk3;
++                    const char * v_data = (const char *)v->data + i*nbv1 + iv2*nbv2 + iv3*nbv3;
++                    const float * k_row = (const float *) k_data;
++                    if (kv_type == GGML_TYPE_F16) {
++                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)k_data, row, DK);
++                        k_row = row;
++                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)v_data, pv + tk * DV, DV);
++                    } else {
++                        memcpy(pv + tk * DV, v_data, DV * sizeof(float));
++                    }
++                    for (int64_t dk = 0; dk < DK; dk++) {
++                        pk[dk * KV_TILE_SZ + tk] = k_row[dk];
++                    }
++                }
++            }
++            memset(VKQ32, 0, Q_TILE_SZ * DV * sizeof(float));
++        }
++
+         for (int64_t ic = 0; ic < n_kv_cols; ic += KV_TILE_SZ) {
+             const int kv_tile = (int)std::min((int64_t)KV_TILE_SZ, n_kv_cols - ic);
+ 
+@@ -9143,7 +9210,13 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+ 
+             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
+             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
+-            for (int tk = 0; tk < kv_tile; tk++) {
++            const float * K_tile = K_f32;
++            const float * V_tile = V32;
++            if (pack_once) {
++                K_tile = kv_pack.data() + (ic / KV_TILE_SZ) * KV_TILE_SZ * (DK + DV);
++                V_tile = K_tile + KV_TILE_SZ * DK;
++            }
++            for (int tk = 0; tk < kv_tile && !pack_once; tk++) {
+                 const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                 if (kv_type == GGML_TYPE_F16) {
+                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
+@@ -9158,7 +9231,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+                 }
+             }
+             memset(KQ, 0, Q_TILE_SZ * KV_TILE_SZ * sizeof(float));
+-            simd_gemm(KQ, (const float *)Q_q, K_f32, Q_TILE_SZ, DK, KV_TILE_SZ);
++            simd_gemm(KQ, (const float *)Q_q, K_tile, Q_TILE_SZ, DK, KV_TILE_SZ);
+             ggml_vec_scale_f32(Q_TILE_SZ * KV_TILE_SZ, KQ, scale);
+ 
+             if (logit_softcap != 0.0f) {
+@@ -9185,7 +9258,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+                 float * kq_row = KQ + tq * KV_TILE_SZ;
+ 
+                 float tile_max;
+-                ggml_vec_max_f32(KV_TILE_SZ, &tile_max, kq_row);
++                ggml_fa_tile_max(KV_TILE_SZ, &tile_max, kq_row);
+ 
+                 if (tile_max == -INFINITY) {
+                     skip[tq] = true;
+@@ -9208,7 +9281,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+ 
+             // V accumulation: VKQ32 += softmax(KQ) * V
+             // Pack V tile to contiguous F32, zero-padded
+-            for (int tk = 0; tk < kv_tile; tk++) {
++            for (int tk = 0; tk < kv_tile && !pack_once; tk++) {
+                 const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
+                 if (kv_type == GGML_TYPE_F16) {
+                     ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)v_data, V32 + tk * DV, DV);
+@@ -9221,7 +9294,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
+                     memset(KQ + tq * KV_TILE_SZ, 0, KV_TILE_SZ * sizeof(float));
+                 }
+             }
+-            simd_gemm(VKQ32, KQ, V32, Q_TILE_SZ, KV_TILE_SZ, DV);
++            simd_gemm(VKQ32, KQ, V_tile, Q_TILE_SZ, KV_TILE_SZ, DV);
+         }
+ 
+         // sinks (apply only to valid rows in the tile)
+diff --git a/src/ggml-cpu/simd-gemm.h b/src/ggml-cpu/simd-gemm.h
+index 969ffd1..9462c6a 100644
+--- a/src/ggml-cpu/simd-gemm.h
++++ b/src/ggml-cpu/simd-gemm.h
+@@ -132,6 +132,25 @@ static void simd_gemm(
+         C += GEMM_RM * N;
+     }
+ 
++    // Tail rows: four at a time where the main kernel takes more (64 = 10 * 6 + 4)
++    if (GEMM_RM > 4) {
++        for (; ii + 4 <= M; ii += 4) {
++            int64_t jj = 0;
++            for (; jj + GEMM_RN * KN <= N; jj += GEMM_RN * KN) {
++                simd_gemm_ukernel<4, GEMM_RN>(C + jj, A, B + jj, K, N);
++            }
++            for (; jj + KN <= N; jj += KN) {
++                simd_gemm_ukernel<4, 1>(C + jj, A, B + jj, K, N);
++            }
++            if (jj < N) {
++                simd_gemm_ukernel_tail<4>(C + jj, A, B + jj, K, N, N - jj);
++            }
++
++            A += 4 * K;
++            C += 4 * N;
++        }
++    }
++
+     // Tail rows: one at a time
+     for (; ii < M; ii++) {
+         int64_t jj = 0;
