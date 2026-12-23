@@ -50,7 +50,8 @@ bin-lowmem/sd-cli --diffusion-model anima-q4.gguf --llm qwen3-q4.gguf \
 ```
 
 - **Time.** On Muse, 512×512 with 4 steps takes about 1.5 minutes, up to about 2.5 when the VM is busy; 512×768 with 8
-  steps 3 to 7 (measured with the earlier Q3 model). A LoRA added almost nothing on WSL2 (not measured on Muse). Before starting, tell the user the
+  steps 3 to 7 (measured with the earlier Q3 model). A LoRA added almost nothing on WSL2; on Muse,
+  while busy, an image with one took 2 min 40 s. Before starting, tell the user the
   range, and that your replies will be slow until it finishes: you run on the same CPU.
 - **Run it in the foreground and wait.** On Muse a process left in the background may stop when you end your turn.
 - **Size.** 512×512 with 4 steps by default. For better quality, `-W 512 -H 768 --steps 8`. Never go below the pixel count of 512×512 (`-W 416 -H 640`, for a full body, is just above it).
@@ -64,7 +65,7 @@ bin-lowmem/sd-cli --diffusion-model anima-q4.gguf --llm qwen3-q4.gguf \
   It draws 4 steps at half the width and height and finishes with 1 step at full size, in about 40% of the time on WSL2.
   For another size, give half of it to `-W` / `-H`, both multiples of 16, and stay near or above the pixel count of
   416×608. The composition differs from a one-stage image of the same seed. On Muse 832×1216 took about
-  2 min 45 s with the tiling below (one stage: about 7 minutes). Decoding 832×1216 needs about 2.4 GB; with less `available` in `free -m`, as on Muse,
+  2 min 45 s with the tiling below, and 5 min 10 s when the VM was busy (one stage: about 7 minutes). Decoding 832×1216 needs about 2.4 GB; with less `available` in `free -m`, as on Muse,
   add `--vae-tiling --vae-tile-size 448 --vae-tile-overlap 0.15`. Use these tile options for
   large images only: at 512×512 they are slower than plain `--vae-tiling`. Works with SnapRef (section 4).
 - **Memory.** sd-cli reads `MemAvailable` when it starts and, when the model does not fit, streams part of it from the
@@ -103,7 +104,7 @@ character (face, hair, eyes, outfit) and the look of the picture carry over, wit
   later images reuse it, with any prompt, seed or size. Another model, LoRA, `--snapref-mode` or `--vae-tiling` setting
   makes a new file. install.sh keeps the 5 used last
   and deletes the others, so do not delete any yourself.
-- **Time:** on Muse, while the VM was busy, 512×512 with 4 steps took about 3 min 15 s for the first image of a picture
+- **Time:** on Muse, while the VM was busy, 512×512 with 4 steps took 3 min 15 s to 3 min 30 s for the first image of a picture
   and 2 min 40 s for the next. Tell the user before starting.
 - `--snapref-strength 1.5` follows the picture more closely, `0.7` the prompt more (default 1, range 0 to 2).
   `--snapref-mode char` takes only the character and leaves the art style to the model and the prompt.

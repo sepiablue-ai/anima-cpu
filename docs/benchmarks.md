@@ -267,7 +267,10 @@ the published Turbo Q4_K_M, see the next section.
 | 512×512, SnapRef, another seed | anima-lowmem-4 | 1991 MB | 105.3 s (reference 26.0 s) | 6.3 s | 120.9 s |
 | 512×512, SnapRef, first image | anima-lowmem-5 | 538 MB | 170.6 s (reference 38.7 s) | 10.5 s | 195.5 s |
 | 512×512, SnapRef, next image, another seed | anima-lowmem-5 | not recorded | 133.1 s (reference read from its file) | 10.2 s | 157.6 s |
+| 832×1216, two stages, 448 px tiles | anima-lowmem-5 | see below | 119.7 + 144.0 s | 42.3 s | 309.5 s |
+| 512×512, a character LoRA | anima-lowmem-5 | see below | 143.3 s | 10.0 s | 157.6 s |
+| 512×512, SnapRef, first image | anima-lowmem-5 | see below | 182.4 s (reference 40.5 s) | 10.5 s | 207.5 s |
 
-The VM was busier during the two anima-lowmem-5 runs: decoding, which did not change between the versions, took 1.6 times
-as long. So they show what the saved reference gains (38 s), not how the two versions compare. The user found no
-breakdown or tile seams in the images.
+In the last three runs 210 to 1035 MB were free. The VM was busier during the anima-lowmem-5 runs: at 512×512 decoding, which did not change between the versions, took 1.6 times
+as long. So they show what the saved reference gains (38 s), not how the two versions compare. In the images of
+the second, fifth and sixth rows the user found no breakdown or tile seams.

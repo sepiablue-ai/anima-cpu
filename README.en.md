@@ -11,17 +11,18 @@ This is an unofficial project, not affiliated with Anima's developer (CircleSton
 ## What it does
 
 - Generates Anima illustrations on the CPU alone with stable-diffusion.cpp (sd-cli) and a minimal set of models
-- Measured on a Muse VM (2026-12-23, the current Q4 model, one run each). Muse's CPUs are shared, so times vary by about 1.5× with the load:
+- Measured on a Muse VM (2026-12-23, the current Q4 model, one run each). Muse's CPUs are shared, so times vary by nearly 2× with the load:
 
-  | Setting | Time |
-  |---|---|
-  | 512×512, 4 steps | 1 min 24 s |
-  | 832×1216, two stages | 2 min 45 s |
-  | 512×512 with a reference picture (SnapRef), first image | 3 min 15 s (CPU busy) |
-  | 512×512 with a reference picture (SnapRef), next image of the same picture | 2 min 38 s (CPU busy) |
+  | Setting | CPU idle | CPU busy |
+  |---|---|---|
+  | 512×512, 4 steps | 1 min 24 s | not measured |
+  | 512×512 with a character LoRA | not measured | 2 min 38 s |
+  | 832×1216, two stages | 2 min 45 s | 5 min 10 s |
+  | 512×512 with a reference picture (SnapRef), first image | not measured | 3 min 15 s to 3 min 28 s |
+  | 512×512 with a reference picture (SnapRef), next image of the same picture | not measured | 2 min 38 s |
 
-  The first two rows were measured with the previous sd-cli (anima-lowmem-4), the last two with the current one (anima-lowmem-5).
-  - A character LoRA used to make it about 1.3 times longer; with the current sd-cli it adds almost nothing (measured on WSL2, not yet on Muse). Little free memory slows decoding down
+  The idle times were measured with the previous sd-cli (anima-lowmem-4), the busy ones with the current one (anima-lowmem-5).
+  - A character LoRA used to make it about 1.3 times longer; with the current sd-cli it adds almost nothing (measured on WSL2; the difference was not measured on Muse). Little free memory slows decoding down
   - Large images such as 832×1216 take about 40% of the time in two stages: drawn at half size, then enlarged and finished (measured on Muse: about 7 min → 2 min 45 s). The composition differs for the same seed
   - The measurements and the reasons for the settings are in [docs/benchmarks.md](docs/benchmarks.md)
 - Converts character LoRAs in sd-scripts format to the sd.cpp format so they can be applied (`tools/convert_lora.py`; see SKILL.md)
@@ -123,13 +124,12 @@ Anima is under the CircleStone Labs Non-Commercial License. The model and its de
 
 ## Status
 
-- **Muse's VM (2026-12-23, the published Q4_K_M):** 512×512, 832×1216 in two stages, and SnapRef (saving and reusing what was read from the picture) were checked.
-- **WSL2 (Ubuntu 24.04):** the above and character LoRAs were checked with a Q4 of Anima base.
-- **Not checked:** a character LoRA on Muse with the current sd-cli (checked with the earlier one on 2026-12-13).
+- **Muse's VM (2026-12-23, the published Q4_K_M):** 512×512, 832×1216 in two stages, a character LoRA, and SnapRef (saving and reusing what was read from the picture) were checked.
+- **WSL2 (Ubuntu 24.04):** the same, with a Q4 of Anima base.
 
 ## Changes
 
-### v1.1
+### v1.1 (2026-12-23)
 
 - Q4 model instead of Q3
 - A low-memory sd-cli that adapts to the free memory
