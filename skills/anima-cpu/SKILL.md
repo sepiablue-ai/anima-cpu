@@ -35,6 +35,7 @@ If you read this file from anywhere but the clone, read the clone's copy now. Th
 few minutes; files in the repository's `assets/` are used without a download); tell the user before it starts, and
 that your replies will be slow meanwhile. If it fails for lack of
 network, go on as long as `bin-lowmem/sd-cli` and the four model files are in `/home/hatch/anima/`.
+The installer ends with the version of anima-cpu, for when the user asks for it.
 
 ## 2. Drawing
 

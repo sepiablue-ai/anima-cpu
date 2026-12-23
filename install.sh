@@ -11,6 +11,8 @@
 # Files found in assets/ next to this script are used instead of being downloaded (same SHA256 check).
 set -euo pipefail
 
+VERSION=1.1  # of anima-cpu; the changes are listed in README.md
+
 DEST="${ANIMA_HOME:-$HOME/anima}"
 SNAPREF=0
 for arg in "$@"; do
@@ -134,6 +136,6 @@ if [ -d refs/cache ]; then
   done
 fi
 
-say "done: $DEST"
+say "anima-cpu v$VERSION, done: $DEST"
 ls -lh "$DEST"/*.gguf "$DEST"/*.safetensors "$DEST"/bin-lowmem/sd-cli >&2
 exit 0

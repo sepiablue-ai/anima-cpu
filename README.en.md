@@ -2,6 +2,8 @@
 
 [日本語](README.md) | English
 
+**Version: v1.1** ([changes](#changes); not related to the number of the model, Anima Turbo v1.1)
+
 Steps and scripts for generating Anima illustrations on a CPU-only machine without a GPU (such as a Muse VM with about 1.1 GB of free memory).
 
 This is an unofficial project, not affiliated with Anima's developer (CircleStone Labs), stable-diffusion.cpp or SnapRef.
@@ -121,4 +123,20 @@ Anima is under the CircleStone Labs Non-Commercial License. The model and its de
 
 ## Status
 
-Installation, generation, and LoRA conversion and use were checked on Muse's VM and on WSL2 (Ubuntu 24.04) on 2026-12-13. SnapRef was checked on Muse's VM and on WSL2 on 2026-12-17. The low-memory sd-cli was checked with our own Q4 build, on WSL2 only (2026-12-22). The decoding change was checked with a Q4 of Anima base, on WSL2 only (2026-12-23). Generation with the published Q4_K_M, and anything on Muse, has not been checked yet.
+- **Muse's VM (2026-12-23, the published Q4_K_M):** 512×512, 832×1216 in two stages, and SnapRef (saving and reusing what was read from the picture) were checked.
+- **WSL2 (Ubuntu 24.04):** the above and character LoRAs were checked with a Q4 of Anima base.
+- **Not checked:** a character LoRA on Muse with the current sd-cli (checked with the earlier one on 2026-12-13).
+
+## Changes
+
+### v1.1
+
+- Q4 model instead of Q3
+- A low-memory sd-cli that adapts to the free memory
+- Faster sampling, decoding and LoRAs
+- Two-stage generation for large images such as 832×1216 in less time
+- SnapRef saves what it reads from a reference picture and reuses it (the 5 used last are kept)
+
+### v1.0 (2026-12-17)
+
+- Generation with the Q3 model, converting and applying character LoRAs, SnapRef (the character of a reference picture without a LoRA)
