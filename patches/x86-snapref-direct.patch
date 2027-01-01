@@ -128,12 +128,14 @@ index 14a6b87..92c81e6 100644
  #include <fstream>
  #include <map>
  #include <memory>
-@@ -31,6 +33,8 @@
+@@ -31,6 +33,10 @@
  #include <fcntl.h>
  #include <sys/mman.h>
  #include <sys/stat.h>
++#if defined(__linux__)
 +#include <sys/vfs.h>
 +#include <linux/magic.h>
++#endif
  #include <unistd.h>
  #endif
  
@@ -158,7 +160,7 @@ index 14a6b87..92c81e6 100644
          static constexpr size_t HEADER = 4096;
 @@ -106,6 +115,7 @@ namespace Anima {
              if (ctx_) ggml_free(ctx_);
- #if defined(__linux__)
+ #if defined(__linux__) || defined(__APPLE__)
              if (map_) munmap(map_, size_);
 +            if (!temporary_.empty()) remove(temporary_.c_str());
  #endif
