@@ -1,0 +1,32 @@
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -1127,2 +1127,8 @@
+ 
++            std::vector<std::string> ref_names;
++            ref_names.reserve(refs.size());
++            for (size_t r = 0; r < refs.size(); ++r) {
++                ref_names.push_back(name + "." + std::to_string(snapref_digest(refs[r], 1469598103934665603ull)) + "." + std::to_string(r));
++            }
++
+             std::vector<int64_t> lengths;
+@@ -1135,3 +1141,3 @@
+                 lengths.push_back(hp * wp);
+-                const std::string ref_name = name + "." + std::to_string(snapref_digest(ref, 1469598103934665603ull)) + "." + std::to_string(r);
++                const std::string& ref_name = ref_names[r];
+                 // RoPE of the reference: t = ref_t, centred on the target (SnapRef _encode_reference)
+@@ -1300,4 +1306,6 @@
+             }
+-            if (use_files && snapref_files_.size() >= refs.size()) {
+-                free_cache_ctx_and_buffer();  // every reference is mapped from its file
++            if (use_files && std::all_of(ref_names.begin(), ref_names.end(), [&](const std::string& ref_name) {
++                    return snapref_files_.count(ref_name) != 0;
++                })) {
++                free_cache_ctx_and_buffer();  // every active reference is mapped from its file
+             }
+@@ -1313,5 +1321,3 @@
+                 for (const auto& pe : ref_pes) run.ref_pe.push_back(&pe);
+-                for (size_t r = 0; r < refs.size(); ++r) {
+-                    run.attn.ref_names.push_back(name + "." + std::to_string(snapref_digest(refs[r], 1469598103934665603ull)) + "." + std::to_string(r));
+-                }
++                run.attn.ref_names = ref_names;
+                 bool biased = false;

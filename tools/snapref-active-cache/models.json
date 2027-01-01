@@ -1,0 +1,27 @@
+[
+  {
+    "name": "snapref_v3.safetensors",
+    "bytes": 763737160,
+    "sha256": "bb386052eb97e8339c26711c05d297fbd5e7e555dedf29ab2f01542b62bbc655"
+  },
+  {
+    "name": "anima-q4.gguf",
+    "bytes": 1384407168,
+    "sha256": "709fceeec6b4f0eb155330c83fd2539406e86c01e431407276a1f31095484782"
+  },
+  {
+    "name": "qwen3-q4.gguf",
+    "bytes": 383270080,
+    "sha256": "7ba759e9ce54b7d059d19a64aa6f6365ac07cc522fdd33c34ccec4487f37b798"
+  },
+  {
+    "name": "vae.safetensors",
+    "bytes": 253806246,
+    "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f"
+  },
+  {
+    "name": "taew.safetensors",
+    "bytes": 22642902,
+    "sha256": "04766eac0221b5390b985ae3fdcca652cbb4b1e8b82b28ea7ff89dfad1b1a93f"
+  }
+]
