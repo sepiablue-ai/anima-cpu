@@ -1,0 +1,596 @@
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -751,6 +751,7 @@
+         LowMemState lowmem_;  // see anima_lowmem.hpp
+         std::unique_ptr<SnapRefAdapter> snapref_adapter_;
+         SnapRefStreamWeights snapref_tgt_;
++        SnapRefRefLoraCache snapref_ref_lora_cache_;
+         ggml_type snapref_tgt_type_ = GGML_TYPE_COUNT;
+         std::map<std::string, std::unique_ptr<SnapRefFile>> snapref_files_;  // by reference name
+         std::map<std::string, ggml_tensor*> snapref_file_kv_;
+@@ -1091,6 +1092,7 @@
+             const auto& x  = *diffusion_params.x;
+             const ggml_type tgt_type = snapref_lora_type(sp.lora_type);
+             if (!snapref_adapter_ || snapref_adapter_->path != sp.path) {
++                snapref_ref_lora_cache_.reset();
+                 snapref_tgt_.release();
+                 snapref_adapter_ = std::make_unique<SnapRefAdapter>();
+                 if (!snapref_adapter_->open(sp.path)) {
+@@ -1168,32 +1170,23 @@
+                     }
+                 }
+                 const int64_t t0 = ggml_time_ms();
+-                SnapRefStreamWeights ref_lora;
++                SnapRefStreamWeights local_ref_lora;
+                 const int row = adapter.mode_row(sp.mode);
+-                if (!ref_lora.load(adapter, "ref", int(config.num_layers), snapref_lora_type(sp.ref_lora_type), row, n_threads)) {
+-                    return {};
+-                }
+-                LOG_INFO("SnapRef: reference LoRA loaded (%s, %.1f MB)", ggml_type_name(snapref_lora_type(sp.ref_lora_type)), ref_lora.bytes / 1048576.0);
+-                SnapRefRun run;
+-                run.lora            = &ref_lora.blocks;
+-                run.use_attn        = true;
+-                run.attn.mode       = SnapRefAttention::Mode::RECORD;
+-                run.attn.name       = ref_name;
+-                run.attn.type       = kv_type;
+-                run.mode_embed      = ref_lora.mode_embed;
+-                run.image_pe        = &ref_pes.back();
+-                auto zero_t         = sd::Tensor<float>::from_vector({0.f});
+-                static const std::vector<sd::Tensor<float>> no_refs;
+-
+-                // Scope the prototype to a single CPU reference without raw
+-                // debugging; fallback to the original recording path on error.
++                const auto ref_type = snapref_lora_type(sp.ref_lora_type);
++                const char* disk_lora = std::getenv("SD_SNAPREF_REF_LORA_MMAP");
++                const std::string disk_mode = disk_lora ? disk_lora : "";
++                const char* direct_flag = getenv("SD_SNAPREF_DIRECT_CAPTURE");
++                const bool direct_ok = use_files && refs.size() == 1 && sd_backend_is_cpu(runtime_backend) &&
++                                       kv_type == GGML_TYPE_F16 && (direct_flag == nullptr || std::string(direct_flag) != "0") &&
++                                       !getenv("SD_SNAPREF_DUMP");
++                const bool request_disk = direct_ok && ref_type == GGML_TYPE_Q8_0 &&
++                                          (disk_mode == "1" || disk_mode == "2" || disk_mode == "3" || disk_mode == "4");
+                 std::unique_ptr<SnapRefFile> direct;
+                 std::map<std::string, ggml_tensor*> direct_tensors;
+                 std::set<std::string> direct_keys;
+-                const char* direct_flag = getenv("SD_SNAPREF_DIRECT_CAPTURE");
+-                if (use_files && refs.size() == 1 && sd_backend_is_cpu(runtime_backend) &&
+-                    run.attn.type == GGML_TYPE_F16 && (direct_flag == nullptr || std::string(direct_flag) != "0") &&
+-                    !getenv("SD_SNAPREF_DUMP")) {
++                auto prepare_direct = [&]() {
++                    direct.reset();
++                    direct_tensors.clear();
+                     try {
+                         direct = std::make_unique<SnapRefFile>();
+                         if (!direct->create_direct(file, sp.cache_id, ref_name, int(config.num_layers),
+@@ -1208,12 +1201,59 @@
+                         direct.reset();
+                         direct_tensors.clear();
+                     }
+-                    if (direct) {
+-                        run.attn.record_files = &direct_tensors;
+-                        run.attn.record_keys = &direct_keys;
++                };
++                if (request_disk) {
++                    // Reserve the canonical cache first. The optional scratch
++                    // allocation must never outcompete that required storage.
++                    prepare_direct();
++                    if (!direct && snapref_ref_lora_cache_.has_disk_backing()) {
++                        snapref_ref_lora_cache_.reset();
++                        prepare_direct();
+                     }
+-                }
+-
++                    if (!direct) LOG_INFO("SnapRef: canonical cache reservation unavailable; reference LoRA uses RAM");
++                }
++                const bool use_disk = request_disk && bool(direct);
++                const bool reuse = use_disk && disk_mode != "1";
++                const char* lora_scratch = use_disk ? cache_dir : nullptr;
++                SnapRefStreamWeights* ref_lora = nullptr;
++                if (reuse) {
++                    ref_lora = snapref_ref_lora_cache_.acquire(local_ref_lora, adapter, int(config.num_layers), ref_type, row, n_threads, lora_scratch);
++                } else {
++                    snapref_ref_lora_cache_.reset();
++                    if (local_ref_lora.load(adapter, "ref", int(config.num_layers), ref_type, row, n_threads, lora_scratch)) {
++                        ref_lora = &local_ref_lora;
++                    }
++                }
++                if (!ref_lora) return {};
++                LOG_INFO("SnapRef: reference LoRA loaded (%s, %.1f MB)", ggml_type_name(ref_type), ref_lora->bytes / 1048576.0);
++                SnapRefRun run;
++                run.lora            = &ref_lora->blocks;
++                run.use_attn        = true;
++                run.attn.mode       = SnapRefAttention::Mode::RECORD;
++                run.attn.name       = ref_name;
++                run.attn.type       = kv_type;
++                run.mode_embed      = ref_lora->mode_embed;
++                run.image_pe        = &ref_pes.back();
++                auto zero_t         = sd::Tensor<float>::from_vector({0.f});
++                static const std::vector<sd::Tensor<float>> no_refs;
++                // Preserve the original order for the default heap route.
++                if (direct_ok && !request_disk) prepare_direct();
++                if (direct) {
++                    run.attn.record_files = &direct_tensors;
++                    run.attn.record_keys = &direct_keys;
++                }
++
++                bool direct_graph_ended = false;
++                int cleanup_marker = 0;
++                auto cleanup_optional_lora = [&](int*) {
++                    if (!direct_graph_ended) runner_end();
++                    snapref_ref_lora_cache_.reset();
++                };
++                // Only arm for the new resource-owning path. On exceptional
++                // exit the graph is torn down before the mapping can disappear.
++                std::unique_ptr<int, decltype(cleanup_optional_lora)> optional_guard(
++                    (ref_lora->disk_backed() || snapref_ref_lora_cache_.owns(ref_lora)) ? &cleanup_marker : nullptr,
++                    cleanup_optional_lora);
+                 auto record = [&]() {
+                     return compute(n_threads, ref, zero_t, tensor_or_empty(sp.context),
+                                    tensor_or_empty(sp.t5_ids), tensor_or_empty(sp.t5_weights), no_refs, &run);
+@@ -1222,6 +1262,7 @@
+                     run.attn.record_files = nullptr;
+                     run.attn.record_keys = nullptr;
+                     runner_end();  // no graph/workspace may retain a writable mapping
++                    direct_graph_ended = true;
+                 };
+                 auto rec = [&]() {
+                     try {
+@@ -1248,6 +1289,17 @@
+                         LOG_WARN("SnapRef: direct capture incomplete, retrying original reference path");
+                         direct.reset();
+                         direct_tensors.clear();
++                        // The direct graph has already ended. Release optional
++                        // scratch before retrying the unmodified heap/cache path;
++                        // this also returns its disk allocation to the filesystem.
++                        if (ref_lora->disk_backed() || snapref_ref_lora_cache_.owns(ref_lora)) {
++                            snapref_ref_lora_cache_.reset();
++                            if (!local_ref_lora.load(adapter, "ref", int(config.num_layers), ref_type, row, n_threads)) return {};
++                            ref_lora = &local_ref_lora;
++                            run.lora = &ref_lora->blocks;
++                            run.mode_embed = ref_lora->mode_embed;
++                        }
++                        optional_guard.release();  // now only the original heap path
+                         rec = record();
+                     }
+                 }
+@@ -1297,6 +1349,15 @@
+                         LOG_WARN("SnapRef: cannot save the reference to %s", file.c_str());
+                     }
+                 }
++                if (direct_saved && snapref_ref_lora_cache_.owns(ref_lora)) {
++                    // Only the successful direct path ended the runner. Never
++                    // end the fallback runner here: it owns the in-memory K/V.
++                    const bool auto_policy = disk_mode == "4";
++                    bool release = disk_mode != "3";
++                    if (auto_policy && ref_lora->disk_backed()) release = snapref_ref_lora_cache_.auto_drop("capture");
++                    snapref_ref_lora_cache_.after_capture(ref_lora, release);
++                }
++                optional_guard.release();
+             }
+             if (use_files && snapref_files_.size() >= refs.size()) {
+                 free_cache_ctx_and_buffer();  // every reference is mapped from its file
+@@ -1343,6 +1404,8 @@
+                                   const DiffusionParams& diffusion_params) override {
+             GGML_ASSERT(diffusion_params.x != nullptr);
+             GGML_ASSERT(diffusion_params.timesteps != nullptr);
++            const char* page_policy = std::getenv("SD_SNAPREF_REF_LORA_MMAP");
++            if (page_policy && std::string(page_policy)=="4") snapref_ref_lora_cache_.check_retained();
+             const auto* extra = diffusion_extra_as<AnimaDiffusionExtra>(diffusion_params);
+             static const std::vector<sd::Tensor<float>> empty_ref_latents;
+             if (extra->snapref != nullptr && !extra->snapref->path.empty()) {
+--- a/src/model/diffusion/anima_snapref.hpp
++++ b/src/model/diffusion/anima_snapref.hpp
+@@ -44,6 +44,7 @@
+ #include "json.hpp"
+ 
+ #include "core/util.h"
++#include "model/diffusion/anima_snapref_page_policy.hpp"
+ 
+ namespace Anima {
+ 
+@@ -425,15 +426,40 @@
+                 ggml_free(ctx_);
+                 ctx_ = nullptr;
+             }
++#if defined(__linux__)
++            if (file_map_) {
++                munmap(file_map_, file_size_);
++                file_map_ = nullptr;
++                file_size_ = 0;
++            }
++#endif
+             blocks.clear();
+             mode_embed = nullptr;
+             bytes      = 0;
+         }
+ 
+         bool loaded() const { return buffer_ != nullptr; }
++        bool disk_backed() const {
++#if defined(__linux__)
++            return file_map_ != nullptr;
++#else
++            return false;
++#endif
++        }
++        bool drop_resident_pages() const {
++#if defined(__linux__)
++            // The graph has ended; clean file pages can fault in again on reuse.
++            if (file_map_ && madvise(file_map_, file_size_, MADV_DONTNEED) != 0) {
++                LOG_WARN("SnapRef: could not drop resident reference LoRA pages");
++                return false;
++            }
++#endif
++            return true;
++        }
+ 
+         // type: GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32 or GGML_TYPE_Q8_0.
+-        bool load(const SnapRefAdapter& adapter, const std::string& stream, int num_blocks, ggml_type type, int mode_row, int n_threads = 1) {
++        bool load(const SnapRefAdapter& adapter, const std::string& stream, int num_blocks, ggml_type type, int mode_row, int n_threads = 1,
++                  const char* scratch_dir = nullptr) {
+             release();
+             static const std::vector<std::pair<std::string, SnapRefLora SnapRefBlockLora::*>> targets = {
+                 {"self_attn.q_proj", &SnapRefBlockLora::self_q},
+@@ -497,7 +523,20 @@
+                     mode_embed = ggml_new_tensor_1d(ctx_, GGML_TYPE_F32, s[1]);
+                 }
+             }
+-            buffer_ = ggml_backend_alloc_ctx_tensors_from_buft(ctx_, ggml_backend_cpu_buffer_type());
++            // Experimental CPU reference-pass storage. The same quantized bytes
++            // become reclaimable disk-backed pages rather than anonymous RAM.
++            // Never change the target LoRA or the existing heap fallback.
++            if (scratch_dir && stream == "ref" && type == GGML_TYPE_Q8_0) {
++                const auto result = allocate_file_buffer(scratch_dir);
++                if (result == FileBufferResult::PARTIAL) {
++                    release();  // some tensors may have been bound; recreate the context
++                    return load(adapter, stream, num_blocks, type, mode_row, n_threads);
++                }
++                if (result == FileBufferResult::SKIPPED) {
++                    LOG_INFO("SnapRef: reference LoRA disk backing unavailable; using RAM");
++                }
++            }
++            if (!buffer_) buffer_ = ggml_backend_alloc_ctx_tensors_from_buft(ctx_, ggml_backend_cpu_buffer_type());
+             if (!buffer_) {
+                 LOG_ERROR("SnapRef: out of memory for the %s LoRA", stream.c_str());
+                 release();
+@@ -551,14 +590,200 @@
+                 }
+                 ggml_backend_tensor_set(mode_embed, values.data() + size_t(mode_row) * shape[1], 0, ggml_nbytes(mode_embed));
+             }
++#if defined(__linux__)
++            if (file_map_) {
++                // Make the written pages clean/reclaimable before the graph runs.
++                // The file is unnamed and closes automatically on process exit.
++                if (msync(file_map_, file_size_, MS_SYNC) != 0) {
++                    LOG_WARN("SnapRef: reference LoRA disk write failed; using RAM");
++                    release();
++                    return load(adapter, stream, num_blocks, type, mode_row, n_threads);
++                }
++                LOG_INFO("SnapRef: reference LoRA disk-backed %.1f MiB (unnamed scratch)", file_size_ / 1048576.0);
++            }
++#endif
+             return true;
+         }
+ 
+     private:
+         ggml_context* ctx_              = nullptr;
+         ggml_backend_buffer_t buffer_   = nullptr;
++        enum class FileBufferResult { SKIPPED, READY, PARTIAL };
++
++#if defined(__linux__)
++        void* file_map_ = nullptr;
++        size_t file_size_ = 0;
++#endif
++
++        FileBufferResult allocate_file_buffer(const char* directory) {
++#if defined(__linux__) && defined(O_TMPFILE)
++            constexpr size_t cap = size_t(512) << 20;
++            const auto buft = ggml_backend_cpu_buffer_type();
++            const size_t alignment = ggml_backend_buft_get_alignment(buft);
++            if (!directory || !*directory || !alignment || alignment > cap || (alignment & (alignment - 1))) return FileBufferResult::SKIPPED;
++            struct Entry { ggml_tensor* tensor; size_t offset; };
++            std::vector<Entry> entries;
++            size_t total = 0;
++            for (auto* tensor = ggml_get_first_tensor(ctx_); tensor; tensor = ggml_get_next_tensor(ctx_, tensor)) {
++                if (tensor->view_src || tensor->data) return FileBufferResult::SKIPPED;
++                const size_t size = ggml_backend_buft_get_alloc_size(buft, tensor);
++                if (!size || size > cap || total > cap - (alignment - 1)) return FileBufferResult::SKIPPED;
++                total = (total + alignment - 1) & ~(alignment - 1);
++                if (size > cap - total) return FileBufferResult::SKIPPED;
++                entries.push_back({tensor, total});
++                total += size;
++            }
++            if (!total || total > cap - (alignment - 1)) return FileBufferResult::SKIPPED;
++            total = (total + alignment - 1) & ~(alignment - 1);
++            // Linux O_TMPFILE avoids filenames, symlink races and orphaned scratch
++            // files; unsupported filesystems simply use the original allocator.
++            const int fd = ::open(directory, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
++            if (fd < 0) return FileBufferResult::SKIPPED;
++            struct statfs filesystem;
++            if (fstatfs(fd, &filesystem) != 0 || filesystem.f_type == TMPFS_MAGIC ||
++                filesystem.f_type == RAMFS_MAGIC ||
++                posix_fallocate(fd, 0, static_cast<off_t>(total)) != 0) {
++                close(fd);
++                return FileBufferResult::SKIPPED;
++            }
++            void* mapping = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            close(fd);
++            if (mapping == MAP_FAILED) return FileBufferResult::SKIPPED;
++            if (reinterpret_cast<uintptr_t>(mapping) % alignment) {
++                munmap(mapping, total);
++                return FileBufferResult::SKIPPED;
++            }
++            auto buffer = ggml_backend_cpu_buffer_from_ptr(mapping, total);
++            if (!buffer) {
++                munmap(mapping, total);
++                return FileBufferResult::SKIPPED;
++            }
++            file_map_ = mapping;
++            file_size_ = total;
++            buffer_ = buffer;
++            auto* base = static_cast<uint8_t*>(mapping);
++            for (const auto& entry : entries) {
++                if (ggml_backend_tensor_alloc(buffer_, entry.tensor, base + entry.offset) != GGML_STATUS_SUCCESS) {
++                    LOG_WARN("SnapRef: reference LoRA disk tensor allocation failed; using RAM");
++                    return FileBufferResult::PARTIAL;
++                }
++            }
++            return FileBufferResult::READY;
++#else
++            (void) directory;
++            return FileBufferResult::SKIPPED;
++#endif
++        }
+     };
+ 
++    // At most one unnamed, clean, disk-backed mapping per runner, never shared
++    // across processes. The adapter is assumed stable while inference reads it.
++    // A filesystem identity stamp guards against ordinary replacement/modification.
++    // No persistent cache filename or content reuse after runner destruction.
++    class SnapRefRefLoraCache {
++    public:
++        void reset() { data_.reset(); retained_ = false; }
++        bool owns(const SnapRefStreamWeights* weights) const { return data_ && data_.get() == weights; }
++        bool has_disk_backing() const { return data_ && data_->disk_backed(); }
++
++        SnapRefStreamWeights* acquire(SnapRefStreamWeights& local, const SnapRefAdapter& adapter,
++                                     int layers, ggml_type type, int row, int threads, const char* directory) {
++#if defined(__linux__)
++            Fingerprint before{};
++            const bool eligible = directory && type == GGML_TYPE_Q8_0 && row >= 0 &&
++                                  fingerprint(adapter.path, directory, before);
++            if (eligible && data_ && data_->disk_backed() && key_.same(before) && path_ == adapter.path &&
++                directory_ == directory && layers_ == layers && type_ == type && row_ == row) {
++                LOG_INFO("SnapRef: reference LoRA reused from unnamed scratch");
++                return data_.get();
++            }
++            reset();
++            if (eligible) {
++                auto fresh = std::make_unique<SnapRefStreamWeights>();
++                if (!fresh->load(adapter, "ref", layers, type, row, threads, directory)) return nullptr;
++                Fingerprint after{};
++                if (!fingerprint(adapter.path, directory, after) || !before.same(after)) {
++                    LOG_WARN("SnapRef: adapter or scratch directory changed during reference LoRA load");
++                    return nullptr;
++                }
++                if (fresh->disk_backed()) {
++                    path_ = adapter.path;
++                    directory_ = directory;
++                    key_ = before;
++                    layers_ = layers;
++                    type_ = type;
++                    row_ = row;
++                    data_ = std::move(fresh);
++                    return data_.get();
++                }
++                // Do not retain heap fallback across requests. Avoid quantizing
++                // twice by returning a temporary object owned by this cache
++                // until the reference pass ends (caller clears it).
++                data_ = std::move(fresh);
++                return data_.get();
++            }
++#else
++            (void) directory;
++#endif
++            return local.load(adapter, "ref", layers, type, row, threads, directory) ? &local : nullptr;
++        }
++
++        void after_capture(const SnapRefStreamWeights* weights, bool drop = true) {
++            if (!owns(weights)) return;
++            if (data_->disk_backed()) {
++                if (drop) {
++                    retained_ = !data_->drop_resident_pages();
++                    if (!retained_) LOG_INFO("SnapRef: reference LoRA page policy drop");
++                } else {
++                    retained_ = true;
++                    LOG_INFO("SnapRef: reference LoRA page policy retain");
++                }
++            } else reset();
++        }
++
++        bool auto_drop(const char* phase) const {
++            const auto h = RefLoraPagePolicy::current();
++            const auto min = RefLoraPagePolicy::minimum(std::getenv("SD_SNAPREF_REF_LORA_AUTO_MIN_MB"));
++            const bool drop = RefLoraPagePolicy::drop(h,min);
++            LOG_INFO("SnapRef: reference LoRA auto %s %s available=%lld MiB min=%lld MiB scope=%s",
++                     phase, drop?"drop":"retain",
++                     h.bytes==RefLoraPagePolicy::unknown?-1ll:(long long)(h.bytes/RefLoraPagePolicy::MiB),
++                     min==RefLoraPagePolicy::unknown?-1ll:(long long)(min/RefLoraPagePolicy::MiB),
++                     RefLoraPagePolicy::scope_name(h.scope));
++            return drop;
++        }
++        // Only after reference graph destruction. Retained clean mapped pages
++        // can be discarded before a later cached/plain request under pressure.
++        void check_retained() {
++            if (retained_ && data_ && data_->disk_backed() && auto_drop("recheck")) {
++                retained_ = !data_->drop_resident_pages();
++            }
++        }
++    private:
++        std::unique_ptr<SnapRefStreamWeights> data_;
++        bool retained_ = false;
++#if defined(__linux__)
++        struct Fingerprint {
++            struct stat file{}, directory{};
++            bool same(const Fingerprint& o) const {
++                return file.st_dev == o.file.st_dev && file.st_ino == o.file.st_ino &&
++                       file.st_size == o.file.st_size &&
++                       file.st_mtim.tv_sec == o.file.st_mtim.tv_sec && file.st_mtim.tv_nsec == o.file.st_mtim.tv_nsec &&
++                       file.st_ctim.tv_sec == o.file.st_ctim.tv_sec && file.st_ctim.tv_nsec == o.file.st_ctim.tv_nsec &&
++                       directory.st_dev == o.directory.st_dev && directory.st_ino == o.directory.st_ino;
++            }
++        };
++        static bool fingerprint(const std::string& path, const char* directory, Fingerprint& f) {
++            return ::stat(path.c_str(), &f.file) == 0 && S_ISREG(f.file.st_mode) &&
++                   ::stat(directory, &f.directory) == 0 && S_ISDIR(f.directory.st_mode);
++        }
++        Fingerprint key_{};
++        std::string path_, directory_;
++        int layers_ = 0, row_ = -1;
++        ggml_type type_ = GGML_TYPE_COUNT;
++#endif
++    };
++
+ }  // namespace Anima
+ 
+ #endif  // __SD_MODEL_DIFFUSION_ANIMA_SNAPREF_HPP__
+--- /dev/null
++++ b/src/model/diffusion/anima_snapref_page_policy.hpp
+@@ -0,0 +1,138 @@
++#ifndef ANIMA_SNAPREF_PAGE_POLICY_HPP
++#define ANIMA_SNAPREF_PAGE_POLICY_HPP
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <limits>
++#include <sstream>
++#include <string>
++#if defined(__linux__)
++#include <sys/vfs.h>
++#include <sys/stat.h>
++#include <cerrno>
++#include <linux/magic.h>
++#endif
++namespace Anima {
++namespace RefLoraPagePolicy {
++constexpr uint64_t MiB = 1024ull * 1024;
++constexpr uint64_t unknown = std::numeric_limits<uint64_t>::max();
++constexpr uint64_t default_min = 2048 * MiB;
++enum class Scope { Unknown, HostOnly, CgroupV2 };
++struct Headroom { uint64_t bytes = unknown; Scope scope = Scope::Unknown; };
++
++inline bool parse_uint(const std::string& s, uint64_t& n) {
++    if (s.empty()) return false;
++    n = 0;
++    for (char c : s) {
++        if (c < '0' || c > '9' || n > (unknown - uint64_t(c - '0')) / 10) return false;
++        n = n * 10 + uint64_t(c - '0');
++    }
++    return true;
++}
++inline uint64_t minimum(const char* value) {
++    if (!value) return default_min;
++    uint64_t mb;
++    // Explicit experimental override, invalid values fail safe.
++    if (!parse_uint(value, mb) || mb < 256 || mb > 1048576) return unknown;
++    return mb * MiB;
++}
++inline bool drop(Headroom h, uint64_t min) {
++    return h.scope == Scope::Unknown || h.bytes == unknown || min == unknown || h.bytes <= min;
++}
++inline uint64_t mem_available(std::istream& in) {
++    for (std::string s; std::getline(in, s);) {
++        std::istringstream row(s);
++        std::string key, value, unit, extra;
++        if (!(row >> key) || key != "MemAvailable:") continue;
++        uint64_t n;
++        if (!(row >> value >> unit) || row >> extra || unit != "kB" ||
++            !parse_uint(value, n) || n >= unknown / 1024) return unknown;
++        return n * 1024;
++    }
++    return unknown;
++}
++inline bool safe_path(const std::string& p) {
++    if (p.empty() || p[0] != '/' || (p.size()>1 && p.back()=='/')) return false;
++    size_t i=1; while(i < p.size()) {
++        size_t e=p.find('/',i);
++        auto part=p.substr(i,e==std::string::npos?e:e-i);
++        if(part.empty()||part=="."||part=="..") return false;
++        if(e==std::string::npos) break;
++        i=e+1;
++    }
++    return true;
++}
++inline bool token(const std::string& path, std::string& s) {
++    std::ifstream file(path);
++    std::string extra;
++    return bool(file >> s) && !(file >> extra);
++}
++inline bool absent(const std::string& path) {
++#if defined(__linux__)
++    struct stat st{};
++    return stat(path.c_str(), &st)!=0 && errno==ENOENT;
++#else
++    return false;
++#endif
++}
++inline Headroom v2_headroom(uint64_t host, const std::string& root, std::string path) {
++    if (host == unknown || !safe_path(path)) return {};
++    uint64_t avail = host;
++    // Visible cgroup ancestors only; lower headroom is conservative.
++    // At the real hierarchy root memory.max/high need not exist.
++    for (;;) {
++        const std::string dir = root + (path == "/" ? "" : path);
++        std::string max, high;
++        bool gotmax = token(dir+"/memory.max",max), gothigh = token(dir+"/memory.high",high);
++        if ((!gotmax || !gothigh) && !(path=="/" && !gotmax && !gothigh && absent(dir+"/memory.max") && absent(dir+"/memory.high"))) return {};
++        if (gotmax && gothigh) {
++            uint64_t cap=unknown;
++            for (const auto& s : {max,high}) {
++                if (s=="max") continue;
++                uint64_t n;
++                if (!parse_uint(s,n) || n==unknown) return {};
++                cap=std::min(cap,n);
++            }
++            if (cap!=unknown) {
++                std::string curr; uint64_t used;
++                if (!token(dir+"/memory.current",curr) || !parse_uint(curr,used) || used==unknown) return {};
++                avail=std::min(avail,used>=cap?uint64_t(0):cap-used);
++            }
++        }
++        if (path=="/") break;
++        size_t slash=path.rfind('/');
++        path=slash==0?"/":path.substr(0,slash);
++    }
++    return {avail,Scope::CgroupV2};
++}
++inline Headroom current() {
++#if defined(__linux__)
++    std::ifstream mem("/proc/meminfo");
++    const uint64_t host=mem_available(mem);
++    if(host==unknown) return {};
++    std::ifstream cg("/proc/self/cgroup");
++    if(!cg) return {};
++    std::string v2, line; bool legacy_mem=false;
++    while(std::getline(cg,line)) {
++        if(line.rfind("0::",0)==0) v2=line.substr(3);
++        else {
++            size_t a=line.find(':'), b=a==std::string::npos?a:line.find(':',a+1);
++            if(b!=std::string::npos && (","+line.substr(a+1,b-a-1)+",").find(",memory,")!=std::string::npos) legacy_mem=true;
++        }
++    }
++    if(legacy_mem || !safe_path(v2)) return {};
++    struct statfs fs{};
++    const std::string root="/sys/fs/cgroup";
++    if(statfs(root.c_str(),&fs)==0 && fs.f_type==CGROUP2_SUPER_MAGIC) return v2_headroom(host,root,v2);
++    // A standalone VM may expose 0::/ but no cgroup filesystem. A non-root
++    // invisible hierarchy is unknown and drops; root-only uses host evidence.
++    return v2=="/"?Headroom{host,Scope::HostOnly}:Headroom{};
++#else
++    return {};
++#endif
++}
++inline const char* scope_name(Scope s) {return s==Scope::CgroupV2?"cgroup-v2":s==Scope::HostOnly?"host-only":"unknown";}
++}
++}
++#endif
