@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import zlib
 from pathlib import Path
 
@@ -265,6 +266,69 @@ class Library(Folder):
         self.assertEqual(self.lib.purge([uid]), 1)
         self.assertEqual(list((self.dir / "webui" / "trash").iterdir()), [])
         self.assertTrue(path.exists())
+
+    def test_trash_missing_and_restore_missing_are_not_reported_as_done(self):
+        a = self.put("a.png")
+        self.lib.scan()
+        uid = self.rows()["a.png"]["uid"]
+        self.lib.set_fav([uid], True)
+        a.rename(a.with_name("held.png"))
+        self.assertEqual(self.lib.trash([uid]), [])
+        self.assertIsNone(self.rows()["a.png"]["trashed"])
+        a.with_name("held.png").rename(a)
+        self.assertEqual(self.lib.trash([uid]), [uid])
+        trash = self.lib.path(uid)
+        trash.rename(trash.with_suffix(".hold"))
+        self.assertEqual(self.lib.restore([uid]), [])
+        self.assertIsNotNone(self.rows()["a.png"]["trashed"])
+        self.assertFalse(a.exists())
+        trash.with_suffix(".hold").rename(trash)
+        self.assertEqual(self.lib.restore([uid]), [uid])
+        self.assertEqual(self.rows()["a.png"]["fav"], 1)
+
+    def test_partial_trash_failure_keeps_completed_move(self):
+        a, b = self.put("a.png"), self.put("b.png")
+        self.lib.scan()
+        auid, buid = (self.rows()[name]["uid"] for name in ("a.png", "b.png"))
+        import shutil
+        real_move = shutil.move
+
+        def move(source, target):
+            if source == b:
+                raise PermissionError("temporarily inaccessible")
+            return real_move(source, target)
+
+        with patch("app.library.shutil.move", side_effect=move):
+            self.assertEqual(self.lib.trash([auid, buid]), [auid])
+        self.assertFalse(a.exists())
+        self.assertTrue(b.exists())
+        self.assertIsNotNone(self.rows()["a.png"]["trashed"])
+        self.assertIsNone(self.rows()["b.png"]["trashed"])
+        self.assertTrue(self.lib.path(auid).is_file())
+        self.assertEqual(self.lib.restore([auid]), [auid])
+        self.assertTrue(a.exists())
+
+    def test_partial_restore_failure_keeps_completed_move(self):
+        a, b = self.put("a.png"), self.put("b.png")
+        self.lib.scan()
+        auid, buid = (self.rows()[name]["uid"] for name in ("a.png", "b.png"))
+        self.lib.trash([auid, buid])
+        import shutil
+        real_move = shutil.move
+
+        def move(source, target):
+            if target == b:
+                raise PermissionError("temporarily inaccessible")
+            return real_move(source, target)
+
+        with patch("app.library.shutil.move", side_effect=move):
+            self.assertEqual(self.lib.restore([auid, buid]), [auid])
+        self.assertTrue(a.exists())
+        self.assertFalse(b.exists())
+        self.assertIsNone(self.rows()["a.png"]["trashed"])
+        self.assertIsNotNone(self.rows()["b.png"]["trashed"])
+        self.assertTrue(self.lib.path(buid).is_file())
+        self.assertEqual(self.lib.restore([buid]), [buid])
 
     def test_albums(self):
         self.put("a.png")

@@ -1,6 +1,6 @@
 // What can be done with a picture, wherever it is shown.
 import { t, duration } from './core.js';
-import { api, failed, toast, form, fill, pictures, view, discard, albums, albumAct, server, draw, values, replaced } from './store.js';
+import { api, failed, toast, form, fill, pictures, view, discard, restore, albums, albumAct, server, draw, values, replaced } from './store.js';
 import { menu, ask } from './controls.js';
 import { usePicture } from './pickers.js';
 import { openTable, isTable } from './table.js';
@@ -108,7 +108,7 @@ export function albumMenu(anchor, uids, options) {
 export function pictureMenu(anchor, p, { after, pick } = {}) {
   const act = (fn) => () => { fn(); after?.(); };
   if (p.trashed) {
-    return menu(anchor, [{ icon: 'undo', text: t('元に戻す'), act: act(() => api('/api/images/restore', { uids: [p.uid] }).catch(failed)) }, { icon: 'trash', text: t('完全に消す…'), danger: true, act: () => purge([p.uid]) }]);
+    return menu(anchor, [{ icon: 'undo', text: t('元に戻す'), act: act(() => restore([p.uid])) }, { icon: 'trash', text: t('完全に消す…'), danger: true, act: () => purge([p.uid]) }]);
   }
   return menu(anchor, [
     pick ? { icon: 'check', text: t('選ぶ'), act: pick } : null,

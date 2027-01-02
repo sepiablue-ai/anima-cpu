@@ -1,6 +1,6 @@
 // The library: a wall of pictures in their own shapes. Only the rows in sight exist on the page.
 import { h, effect, signal, icon, t, clamp, dayKey, dayName, stored, later, typing, locale } from './core.js';
-import { pictures, changedAt, albums, view, favourite, discard, albumAct, scanning, api, failed } from './store.js';
+import { pictures, changedAt, albums, view, favourite, discard, restore, albumAct, scanning } from './store.js';
 import { query, place, shape, made, span, sort, took, found, facets, totals, filtered, clearFilters } from './search.js';
 import { button, iconButton, menu, ask } from './controls.js';
 import { get, pictureMenu, albumMenu, download, purge, again, reuse } from './actions.js';
@@ -295,7 +295,7 @@ function selectionBar() {
   const none = () => { selected.v = new Set(); };
   return h('div.selbar', { on: () => ({ open: selected.v.size > 0 }) },
     h('b', () => t('{n}枚を選択中', { n: selected.v.size })),
-    () => (place.v === 'trash' ? [button('undo', t('元に戻す'), () => { api('/api/images/restore', { uids: uids() }).catch(failed); none(); }), button('trash', t('完全に消す…'), () => purge(uids()).then(none), { class: 'btn danger' })] : [
+    () => (place.v === 'trash' ? [button('undo', t('元に戻す'), () => { restore(uids()); none(); }), button('trash', t('完全に消す…'), () => purge(uids()).then(none), { class: 'btn danger' })] : [
       iconButton('heart', t('お気に入り (F)'), () => { const all = uids().every((u) => get(u)?.fav); favourite(uids(), !all); }),
       iconButton('folder', t('アルバムに入れる'), (e) => albumMenu(e.currentTarget, uids(), { side: 'above' })),
       () => (selected.v.size === 2 ? button('compare', t('比べる'), () => { const [a, b] = uids(); openCompare(get(a), get(b)); }) : null),

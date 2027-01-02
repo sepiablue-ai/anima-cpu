@@ -301,38 +301,52 @@ class Library:
     def trash(self, uids: list[str]) -> list[str]:
         """Move pictures to the trash folder; they can be put back from there."""
         done = []
-        with self.lock, self.db:
-            for uid in uids:
+        with self.lock:
+            for uid in dict.fromkeys(uids):
                 r = self.db.execute("SELECT id, path, params FROM images WHERE uid=? AND trashed IS NULL", (uid,)).fetchone()
                 if not r:
                     continue
                 source = self._abs(r["path"])
                 target = self.config.trash / f"{uid}{source.suffix}"
-                if source.exists():
+                try:
+                    if not source.is_file() or target.exists() or target.is_symlink():
+                        continue
                     shutil.move(source, target)
-                self.db.execute("INSERT OR REPLACE INTO kv VALUES(?,?)", (f"trash:{uid}", json.dumps(r["path"])))
-                self.db.execute("UPDATE images SET path=?, trashed=?, rev=? WHERE id=?",
-                                (self._rel(target), time.time(), self._next(), r["id"]))
+                except OSError:
+                    continue
+                # A later file's failure must not roll back an earlier successful move.
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO kv VALUES(?,?)", (f"trash:{uid}", json.dumps(r["path"])))
+                    self.db.execute("UPDATE images SET path=?, trashed=?, rev=? WHERE id=?",
+                                    (self._rel(target), time.time(), self._next(), r["id"]))
+                self._dirs[str(source.parent)] = 0
                 done.append(uid)
         return done
 
     def restore(self, uids: list[str]) -> list[str]:
         done = []
-        with self.lock, self.db:
-            for uid in uids:
+        with self.lock:
+            for uid in dict.fromkeys(uids):
                 r = self.db.execute("SELECT id, path FROM images WHERE uid=? AND trashed IS NOT NULL", (uid,)).fetchone()
                 home = self.kv(f"trash:{uid}")
                 if not r or not home:
                     continue
+                source = self._abs(r["path"])
                 target = self._abs(home)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                while target.exists():
-                    target = target.with_name(f"{target.stem}-r{target.suffix}")
-                if self._abs(r["path"]).exists():
-                    shutil.move(self._abs(r["path"]), target)
-                self.db.execute("UPDATE images SET path=?, trashed=NULL, rev=? WHERE id=?",
-                                (self._rel(target), self._next(), r["id"]))
-                self.db.execute("DELETE FROM kv WHERE k=?", (f"trash:{uid}",))
+                try:
+                    if not source.is_file():
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    while target.exists() or target.is_symlink():
+                        target = target.with_name(f"{target.stem}-r{target.suffix}")
+                    shutil.move(source, target)
+                except OSError:
+                    continue
+                with self.db:
+                    self.db.execute("UPDATE images SET path=?, trashed=NULL, rev=? WHERE id=?",
+                                    (self._rel(target), self._next(), r["id"]))
+                    self.db.execute("DELETE FROM kv WHERE k=?", (f"trash:{uid}",))
+                self._dirs[str(target.parent)] = 0
                 done.append(uid)
         return done
 

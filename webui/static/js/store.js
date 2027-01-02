@@ -84,21 +84,37 @@ export async function favourite(uids, fav) {
   try { await api('/api/images/fav', { uids, fav }); } catch (e) { failed(e); }
 }
 const undoable = [];
+function reportIncomplete(uids, done) {
+  if (done.length < uids.length) failed(new Error(t('{n}枚中{m}枚を処理できませんでした', { n: uids.length, m: uids.length - done.length })));
+}
 export async function discard(uids) {
   if (!uids.length) return;
-  const now = Date.now() / 1000;
-  for (const u of uids) { const p = pictures.byId.get(u); if (p) p.trashed = now; }
-  changedAt.v++;
   try {
     const { done } = await api('/api/images/trash', { uids });
-    undoable.push(done);
-    toast(done.length > 1 ? t('{n}枚をゴミ箱に移しました', { n: done.length }) : t('ゴミ箱に移しました'), { label: t('元に戻す'), action: undo, ms: 8000 });
+    if (done.length) {
+      undoable.push(done);
+      toast(done.length > 1 ? t('{n}枚をゴミ箱に移しました', { n: done.length }) : t('ゴミ箱に移しました'), { label: t('元に戻す'), action: () => undo(done), ms: 8000 });
+    }
+    reportIncomplete(uids, done);
+    await sync();
   } catch (e) { failed(e); pictures.rev = 0; sync(); }
 }
-export async function undo() {
-  const uids = undoable.pop();
-  if (!uids) return;
-  try { await api('/api/images/restore', { uids }); toast(t('元に戻しました')); } catch (e) { failed(e); }
+export async function restore(uids) {
+  try {
+    const { done } = await api('/api/images/restore', { uids });
+    if (done.length) toast(t('元に戻しました'));
+    reportIncomplete(uids, done);
+    await sync();
+    return done;
+  } catch (e) { failed(e); pictures.rev = 0; sync(); return []; }
+}
+export async function undo(uids = undoable.at(-1)) {
+  const i = undoable.indexOf(uids);
+  if (i < 0) return;
+  undoable.splice(i, 1);
+  const done = await restore(uids);
+  const left = uids.filter((u) => !done.includes(u));
+  if (left.length) undoable.push(left);
 }
 export async function albumAct(action, uids, album, name) {
   try { return (await api('/api/images/album', { action, uids, album, name })).album; } catch (e) { failed(e); return null; }
