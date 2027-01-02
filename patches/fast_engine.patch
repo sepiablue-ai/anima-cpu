@@ -1209,7 +1209,7 @@ index 3c31ab8..14a6b87 100644
 +#include <thread>
  #include <vector>
  
- #if defined(__linux__)
+ #if defined(__linux__) || defined(__APPLE__)
 @@ -344,7 +347,7 @@ namespace Anima {
          bool loaded() const { return buffer_ != nullptr; }
  
