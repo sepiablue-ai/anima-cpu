@@ -1,0 +1,176 @@
+--- a/src/ggml-cpu/fast/threads.h
++++ b/src/ggml-cpu/fast/threads.h
+@@ -3,7 +3,10 @@
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cerrno>
++#include <climits>
+ #include <cstdint>
++#include <cstdlib>
+ #include <memory>
+ #include <new>
+ #include <thread>
+@@ -11,9 +14,41 @@
+ #if defined(__x86_64__) || defined(_M_X64)
+ #include <immintrin.h>
+ #endif
++#if defined(__linux__)
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ 
+ namespace fast {
+ 
++#if defined(__linux__)
++inline int parse_env_int_threads(const char * name, int min_v, int max_v, int fallback) {
++    const char * e = std::getenv(name);
++    if (!e || *e == '\0') return fallback;
++    char * end = nullptr;
++    errno = 0;
++    const long v = std::strtol(e, &end, 10);
++    if (errno != 0 || end == e || *end != '\0') return fallback;
++    if (v < min_v) return min_v;
++    if (v > max_v) return max_v;
++    return (int) v;
++}
++
++inline bool futex_enabled() {
++    static const bool on = [] {
++        const char * e = std::getenv("SD_FAST_FUTEX");
++        return !(e && e[0] == '0' && e[1] == '\0');
++    }();
++    return on;
++}
++
++inline int futex_spins() {
++    static const int spins = parse_env_int_threads("SD_FAST_FUTEX_SPINS", 1, 100000, 500);
++    return spins;
++}
++#endif
++
+ // For waiting until another thread has done something. Mostly that takes microseconds, so look again and again at first.
+ // When it takes longer, that thread has probably lost its processor: to another program, to another thread of ours where
+ // there are more of them than processors, or to another machine on the same host. Then let others run, and when that does
+@@ -33,14 +68,70 @@
+     }
+ };
+ 
++// count / turn / waiting を 64B 間隔に配置しつつ alignof(barrier)==4 を維持
++// (plan の確保アラインメントが 16B/32B でも over-aligned placement-new UB を回避)
+ struct barrier {
+-    std::atomic<int> count{0}, turn{0};
++    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) &&
++                      alignof(std::atomic<uint32_t>) == alignof(uint32_t) &&
++                      std::atomic<uint32_t>::is_always_lock_free,
++                  "futex requires 32-bit lock-free atomic");
++    std::atomic<int>      count{0};
++    uint8_t               pad0_[60]{};
++    std::atomic<uint32_t> turn{0};
++    uint8_t               pad1_[60]{};
++    std::atomic<int>      waiting{0};
++    uint8_t               pad2_[60]{};
++
+     void wait(int nth) {
+-        const int t = turn.load(std::memory_order_relaxed);
++        if (nth <= 1) return;
++        const uint32_t t = turn.load(std::memory_order_relaxed);
+         if (count.fetch_add(1, std::memory_order_acq_rel) == nth - 1) {
+             count.store(0, std::memory_order_relaxed);
++#if defined(__linux__)
++            if (futex_enabled()) {
++                turn.store(t + 1, std::memory_order_seq_cst);
++                if (waiting.load(std::memory_order_seq_cst) > 0) {
++                    (void) syscall(SYS_futex, static_cast<void *>(&turn),
++                                   FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
++                }
++                return;
++            }
++#endif
+             turn.store(t + 1, std::memory_order_release);
+         } else {
++#if defined(__linux__)
++            if (futex_enabled()) {
++                static std::atomic<bool> futex_unavailable{false};
++                const int max_spins = futex_spins();
++                patience p;
++                int looks = 0;
++                while (turn.load(std::memory_order_acquire) == t) {
++                    if (++looks < max_spins) {
++#if defined(__x86_64__) || defined(_M_X64)
++                        _mm_pause();
++#endif
++                    } else if (futex_unavailable.load(std::memory_order_relaxed)) {
++                        p.look_again();
++                    } else {
++                        waiting.fetch_add(1, std::memory_order_seq_cst);
++                        long rc = 0;
++                        int err = 0;
++                        if (turn.load(std::memory_order_seq_cst) == t) {
++                            rc  = syscall(SYS_futex, static_cast<void *>(&turn),
++                                          FUTEX_WAIT_PRIVATE, t, nullptr, nullptr, 0);
++                            err = (rc == -1) ? errno : 0;
++                        }
++                        waiting.fetch_sub(1, std::memory_order_relaxed);
++                        // seccomp / 古いカーネル等で SYS_futex 不可なら syscall ストームを防ぎ patience へ退避
++                        if (rc == -1 && err != EAGAIN && err != EINTR) {
++                            futex_unavailable.store(true, std::memory_order_relaxed);
++                            p.look_again();
++                        }
++                    }
++                }
++                return;
++            }
++#endif
+             for (patience p; turn.load(std::memory_order_acquire) == t;) p.look_again();
+         }
+     }
+--- a/src/ggml-cpu/fast/dit-block.cpp
++++ b/src/ggml-cpu/fast/dit-block.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "../simd-gemm.h"
+ 
++#include <cerrno>
+ #include <cmath>
+ #include <cstdlib>
+ #include <memory>
+@@ -74,6 +75,10 @@
+     return parts;
+ }
+ 
++int max_parts_for(int tiles) {
++    return std::max(1, std::max((tiles + PART_TILES / 2) / PART_TILES, tiles / 3));
++}
++
+ // ---------------------------------------------------------------- LoRA
+ //
+ // ggml multiplies these small matrices with llamafile's kernels, which keep 16 sums per result: value k of a row goes to
+@@ -698,7 +703,7 @@
+             const int nb2 = (int) (a.ff_out.w->ne[0] / QK_K);
+             act2 = take<act_sb>((size_t) tiles * nb2);
+             dq   = take_lora(a.ff_in, tiles);
+-            set(w_rows, tiles, nb2, parts_for(tiles, nb2));
++            set(w_rows, tiles, nb2, max_parts_for(tiles));
+         } else {
+             const bool self = a.kind == SD_DIT_SELF_ATTENTION;
+             int64_t groups = 0;  // of 16 tokens
+@@ -718,7 +723,7 @@
+             const int c_tiles = (int) ((s.n_own + NC - 1) / NC);
+             dk     = take_lora(a.k, c_tiles);
+             dv     = take_lora(a.v, c_tiles);
+-            set(w_rows, tiles, (self ? 3 : 1) * a.heads, parts_for(tiles, (self ? 3 : 1) * a.heads));
++            set(w_rows, tiles, (self ? 3 : 1) * a.heads, max_parts_for(tiles));
+             if (!self) {
+                 act_ctx = take<act_sb>((size_t) c_tiles * (a.context->ne[0] / QK_K));
+                 set(w_ctx, c_tiles, 2 * a.heads, 1);
+@@ -736,7 +741,7 @@
+             }
+         }
+         const int64_t steps = (D + O_ROWS - 1) / O_ROWS;
+-        set(w_out, tiles, steps, parts_for(tiles, steps));
++        set(w_out, tiles, steps, max_parts_for(tiles));
+     }
+ 
+     // ---- LoRA of the last layer: its input appears in pieces of 256 values, which have to be added up in order
