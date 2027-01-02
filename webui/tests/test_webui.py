@@ -386,6 +386,27 @@ class Http(Folder):
         self.assertEqual((self.dir / "refs" / name).read_bytes(), png())
 
 
+class EngineStartup(Folder):
+    def test_early_exit_preserves_engine_error(self):
+        async def run():
+            from app.engine import EngineError
+            app = server.App(self.dir)
+            folder = self.dir / "bin-lowmem"
+            folder.mkdir(exist_ok=True)
+            exe = folder / "sd-server"
+            exe.write_text("#!/bin/sh\nprintf '[E] Model failed to load\\n'\nexit 3\n")
+            exe.chmod(0o755)
+            try:
+                with self.assertRaisesRegex(EngineError, "Model failed to load"):
+                    await app.engine.ensure(None)
+                self.assertIsNone(app.engine.proc)
+                self.assertEqual(app.engine.status()["state"], "off")
+            finally:
+                await app.engine.close()
+                app.library.close()
+        asyncio.run(run())
+
+
 class Drawing(Folder):
     """The whole way of a picture, with programs in place of sd-server and sd-cli that draw nothing."""
     SERVER = """#!{python}
