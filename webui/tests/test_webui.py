@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import zlib
 from pathlib import Path
 
@@ -248,6 +249,66 @@ class Library(Folder):
         extra.rename(self.dir / "unplugged")
         self.lib.scan()
         self.assertIn("far", self.rows())
+
+    def test_unreadable_folder_keeps_favourites_and_albums(self):
+        (self.dir / "outputs" / "nested").mkdir()
+        child = self.put("nested/inner/a.png")
+        direct = self.put("nested/b.png")
+        self.lib.scan()
+        before = self.rows()
+        ids = [r["uid"] for r in before.values()]
+        self.lib.set_fav(ids, True)
+        album = self.lib.album("create", ids, name="Keep")
+        rev = self.lib.rev
+        real_scandir = os.scandir
+
+        def unreadable(path):
+            if str(path) == str(direct.parent):
+                raise PermissionError("temporarily inaccessible")
+            return real_scandir(path)
+
+        with patch("app.library.os.scandir", side_effect=unreadable):
+            self.assertEqual(self.lib.scan(), 0)
+            self.assertEqual(self.lib.scan(full=False), 0)
+        self.assertEqual(self.lib.rows(rev)["gone"], [])
+        self.assertEqual({r["uid"] for r in self.rows().values()}, set(ids))
+        self.assertTrue(all(r["fav"] and r["albums"] == [album] for r in self.rows().values()))
+        self.assertEqual(self.lib.scan(full=False), 0)
+        self.assertTrue(child.exists())
+
+    def test_unreadable_file_stat_does_not_abort_or_remove(self):
+        a = self.put("a.png")
+        self.lib.scan()
+        uid = self.rows()["a.png"]["uid"]
+        self.lib.set_fav([uid], True)
+        self.put("b.png")
+        real_scandir = os.scandir
+
+        class Entry:
+            def __init__(self, entry):
+                self.entry = entry
+
+            def __getattr__(self, key):
+                return getattr(self.entry, key)
+
+            def stat(self):
+                if self.entry.path == str(a):
+                    raise OSError("transient stat failure")
+                return self.entry.stat()
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def wrapped(path):
+            with real_scandir(path) as entries:
+                yield [Entry(e) for e in entries]
+
+        with patch("app.library.os.scandir", side_effect=wrapped):
+            self.assertEqual(self.lib.scan(), 1)
+        self.assertEqual(self.rows()["a.png"]["uid"], uid)
+        self.assertEqual(self.rows()["a.png"]["fav"], 1)
+        self.assertIn("b.png", self.rows())
+        self.assertEqual(self.lib.scan(full=False), 0)
 
     def test_trash(self):
         path = self.put("a.png")

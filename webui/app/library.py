@@ -128,7 +128,7 @@ class Library:
                 except OSError:
                     stack.append(d)
         else:
-            stack = roots
+            stack = list(roots)
         seen = set()
         while stack:
             d = stack.pop()
@@ -144,10 +144,13 @@ class Library:
                 # look at a folder that has just changed once more
                 self._dirs[d] = 0 if abs(time.time_ns() - stamp) < 2_500_000_000 else stamp
                 yield d, [e for e in entries if os.path.splitext(e.name)[1].lower() in SUFFIXES and e.is_file()]
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 self._dirs.pop(d, None)
                 if d not in roots and any(d.startswith(r + os.sep) and os.path.isdir(r) for r in roots):
                     yield d, []  # deleted; a root that is gone is a drive that is not there now
+            except OSError:
+                self._dirs[d] = 0
+                yield d, None  # inaccessible is not deleted; retry the folder
 
     def scan(self, full=True, progress=None) -> int:
         """Bring the index in line with the folders. Returns how many entries changed."""
@@ -159,14 +162,21 @@ class Library:
         by_dir: dict[str, set] = {}
         for p in known:
             by_dir.setdefault(os.path.dirname(str(self._abs(p))), set()).add(p)
-        fresh, seen_dirs = [], set()
+        fresh, seen_dirs, inaccessible = [], set(), set()
         for d, entries in folders:
+            if entries is None:
+                inaccessible.add(d)
+                continue
             seen_dirs.add(d)
             here = by_dir.get(d, set())
             for e in entries:
                 rel = self._rel(e.path)
                 here.discard(rel)
-                st = e.stat()
+                try:
+                    st = e.stat()
+                except OSError:
+                    self._dirs[d] = 0
+                    continue  # an unreadable file is still present
                 old = known.get(rel)
                 if not old or (old["mtime"], old["bytes"]) != (st.st_mtime_ns, st.st_size):
                     fresh.append((e.path, st))
@@ -177,6 +187,11 @@ class Library:
                     or not any(d == str(r) or d.startswith(str(r) + os.sep) for r in self.roots())}
         else:
             lost = {p for d in seen_dirs for p in by_dir.get(d, ())}
+        # A permission or I/O error in any ancestor is not proof of removal.
+        if inaccessible:
+            lost = {p for p in lost if not any(
+                os.path.dirname(str(self._abs(p))) == d or
+                os.path.dirname(str(self._abs(p))).startswith(d + os.sep) for d in inaccessible)}
         moved = {(known[p]["mtime"], known[p]["bytes"]): p for p in lost}
         changed = 0
         for i in range(0, len(fresh), 200):
